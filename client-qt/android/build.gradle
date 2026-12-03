@@ -1,0 +1,120 @@
+// UmediaPlus: Qt 6.11's android template build.gradle (src/android/templates/build.gradle, identical
+// across the armv7 / arm64 / x86_64 kits apart from line endings) - unchanged except where marked
+// "UmediaPlus". androiddeployqt copies this file over its template because it sits in
+// QT_ANDROID_PACKAGE_SOURCE_DIR (client-qt/android); the variables it uses (qtAndroidDir,
+// androidCompileSdkVersion, qtTargetAbiList, ...) come from the gradle.properties it generates.
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+
+    dependencies {
+        //noinspection AndroidGradlePluginVersion
+        classpath 'com.android.tools.build:gradle:9.0.0'
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0"
+    }
+}
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+apply plugin: qtGradlePluginType
+
+dependencies {
+    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
+    //noinspection GradleDependency
+    implementation 'androidx.core:core:1.17.0'
+
+    // --- UmediaPlus: the ExoPlayer engine (org.umediaplus.UmpExoPlayer, org.umediaplus.exo/avi) ---
+    // Media3 ExoPlayer; brings media3-common/-datasource/-extractor/-decoder/-container.
+    implementation 'androidx.media3:media3-exoplayer:1.11.1'
+    // HLS: «Трой, покажи квартиру» — живой поток 3D с ПК (tools/troy_3d, плейлист в /show/kv3d/ шлюза).
+    // Без модуля .m3u8 уходил в libVLC, а тот держит живой поток в 15 с от эфира (adaptive-livedelay).
+    implementation 'androidx.media3:media3-exoplayer-hls:1.11.1'
+    // @Nullable/@OptIn in our sources (Media3 declares it runtime-only; androidx.core above also
+    // exports it - stated here so the engine does not depend on that).
+    implementation 'androidx.annotation:annotation:1.9.1'
+    // FFmpeg decoders for what Android's MediaCodec lacks: AC3, E-AC3 (JOC), DTS, TrueHD audio of
+    // the .mkv files, and MPEG-4 Part 2 ASP video (used through org.umediaplus.exo.
+    // Mpeg4FfmpegVideoRenderer). Built against Media3 1.11.1 exactly (the version suffix); GPLv3.
+    // Adds ~7.1 MB of .so per ABI (armeabi-v7a: libavcodec 5.4 MB, swscale 0.8, avutil 0.7,
+    // media3ext 0.13, swresample 0.08) - only the ABI in qtTargetAbiList is packaged.
+    implementation 'io.github.anilbeesetti:nextlib-media3ext:1.11.1-0.16.0'
+}
+
+android {
+    /*******************************************************
+     * The following variables:
+     * - androidBuildToolsVersion,
+     * - androidCompileSdkVersion
+     * - qtAndroidDir - holds the path to qt android files
+     *                   needed to build any Qt application
+     *                   on Android.
+     * - qtGradlePluginType - whether to build an app or a library
+     *
+     * are defined in gradle.properties file. This file is
+     * updated by QtCreator and androiddeployqt tools.
+     * Changing them manually might break the compilation!
+     *******************************************************/
+
+    namespace = androidPackageName
+    // UmediaPlus: Media3 1.11 and NextLib declare minCompileSdk=36 in their AAR metadata. Qt 6.11
+    // passes android-36 today; should a Qt update ever pass less, compile against 36 anyway (only
+    // compileSdk - minSdk/targetSdk stay Qt's, set from CMake).
+    def qtCompileSdk = androidCompileSdkVersion.toString().replaceAll('[^0-9]', '')
+    compileSdkVersion((qtCompileSdk.isEmpty() || qtCompileSdk.toInteger() < 36) ? 36 : androidCompileSdkVersion)
+    buildToolsVersion androidBuildToolsVersion
+    ndkVersion = androidNdkVersion
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = [qtAndroidDir + '/src', 'src', 'java']
+            kotlin.srcDirs = [qtAndroidDir + '/src', 'src', 'kotlin']
+            aidl.srcDirs = [qtAndroidDir + '/src', 'src', 'aidl']
+            res.srcDirs = [qtAndroidDir + '/res', 'res']
+            resources.srcDirs = ['resources']
+            renderscript.srcDirs = ['src']
+            assets.srcDirs = ['assets', '../troy-assets']
+            jniLibs.srcDirs = ['libs']
+       }
+    }
+
+    tasks.withType(JavaCompile) {
+        options.incremental = true
+        options.compilerArgs += ['-Xlint:all']
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lintOptions {
+        abortOnError = false
+    }
+
+    aaptOptions {
+        // Do not compress Qt binary resources file
+        noCompress 'rcc'
+        // The procedural scene replaces the four raster keyframes from APK 122.
+        ignoreAssetsPatterns.add('troy_live')
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = legacyPackaging
+        }
+    }
+
+    defaultConfig {
+        resConfig "en"
+        minSdkVersion qtMinSdkVersion
+        targetSdkVersion qtTargetSdkVersion
+        ndk.abiFilters = qtTargetAbiList.split(",")
+    }
+}

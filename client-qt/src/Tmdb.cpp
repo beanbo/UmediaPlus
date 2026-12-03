@@ -1,0 +1,521 @@
+#include "GatewayAuth.h"
+#include "Tmdb.h"
+
+#include "config.h"   // UMP_TMDB_RELAY_DEFAULT
+
+#include <QNetworkAccessManager>
+#include <QNetworkRequest>
+#include <QNetworkReply>
+#include <QNetworkDiskCache>
+#include <QStandardPaths>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <QRegularExpression>
+#include <QUrl>
+#include <QUrlQuery>
+#include <QDate>
+#include <algorithm>
+#include <cstdlib>
+
+namespace {
+QString chopSlashes(QString s)
+{
+    s = s.trimmed();
+    while (s.endsWith(QLatin1Char('/'))) s.chop(1);
+    return s;
+}
+
+// Title key for matching a search hit against the name we asked with: lowercase, ё→е, letters and
+// digits only. «Бункер / Укрытие» and «Укрытие» are then compared part by part by the caller.
+QString matchKey(const QString &s)
+{
+    QString out;
+    out.reserve(s.size());
+    for (QChar c : s.toLower()) {
+        if (c == QChar(u'ё')) c = QChar(u'е');
+        if (c.isLetterOrNumber()) out.append(c);
+    }
+    return out;
+}
+} // namespace
+
+QString Tmdb::relayBase()
+{
+    // Read once: the value cannot change during a run, and this sits on the per-image path of the
+    // direct-mode poster rewrite.
+    static const QString base = [] {
+        QString r = qEnvironmentVariable("UMP_TMDB_RELAY");
+        if (!qEnvironmentVariableIsSet("UMP_TMDB_RELAY"))
+            r = QString::fromUtf8(UMP_TMDB_RELAY_DEFAULT);
+        r = chopSlashes(r);
+        const QString low = r.toLower();
+        if (low == QLatin1String("off") || low == QLatin1String("0") || low == QLatin1String("none"))
+            return QString();
+        return r;
+    }();
+    return base;
+}
+
+QString Tmdb::reachableImageUrl(const QString &url)
+{
+    if (url.isEmpty())
+        return url;
+    const QUrl u(url);
+    const QString host = u.host().toLower();
+    if (host != QLatin1String("image.tmdb.org") && host != QLatin1String("imagetmdb.com"))
+        return url;
+    // Both hosts share the /t/p/<size>/<file> layout — the mirror is a byte-for-byte proxy of the
+    // official one, which is why the gateway's episode map (imagetmdb.com) and this class
+    // (image.tmdb.org) can be treated as one source here.
+    const QString path = u.path(QUrl::FullyEncoded);
+    if (!path.startsWith(QLatin1String("/t/p/")))
+        return url;
+    const QString relay = relayBase();
+    if (!relay.isEmpty())
+        return relay + QStringLiteral("/img") + path;
+    return QStringLiteral("https://image.tmdb.org") + path;
+}
+
+bool Tmdb::isRelayUrl(const QString &url)
+{
+    const QString relay = relayBase();
+    return !relay.isEmpty() && url.startsWith(relay + QLatin1Char('/'), Qt::CaseInsensitive);
+}
+
+bool Tmdb::isPlaceholderEpisodeName(const QString &name)
+{
+    const QString n = name.trimmed();
+    if (n.isEmpty())
+        return true;
+    // «Серия 3» (the client's own placeholder), «Эпизод 3» / «Episode 3» (TMDB's stand-in when a
+    // translation is missing — the gateway's overlay treats it as empty too).
+    static const QRegularExpression bare(QStringLiteral("^(серия|эпизод|episode)\\s*\\d+$"),
+                                         QRegularExpression::CaseInsensitiveOption);
+    // umedia's channel title, which is the file name: «Сверхъестественное s09e01 LostFilm».
+    static const QRegularExpression sxe(QStringLiteral("(^|[^\\p{L}\\p{N}])s\\d{1,2}\\s*e\\d{1,3}([^\\p{L}\\p{N}]|$)"),
+                                        QRegularExpression::CaseInsensitiveOption);
+    return bare.match(n).hasMatch() || sxe.match(n).hasMatch();
+}
+
+Tmdb::Tmdb(QObject *parent)
+    : QObject(parent), m_nam(new QNetworkAccessManager(this))
+{
+    // Persist the TMDB JSON lookups (id resolutions, season/still lists) on disk so cold starts don't
+    // re-hit the API — UMP_CACHE_DIR points this at the second disk. The images themselves are cached
+    // by the QML engine's NAM (see client-qt/main.cpp). Together: everything from TMDB is cached.
+    auto *cache = new QNetworkDiskCache(this);
+    QString cdir = qEnvironmentVariable("UMP_CACHE_DIR");
+    if (cdir.isEmpty()) cdir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    cache->setCacheDirectory(cdir + QStringLiteral("/tmdb-api"));
+    cache->setMaximumCacheSize(256LL * 1024 * 1024);
+    m_nam->setCache(cache);
+
+    m_key = qEnvironmentVariable("UMP_TMDB_KEY");
+    const QString relay = relayBase();
+    // An explicit base always wins (a deliberate override); otherwise the relay; otherwise official.
+    m_api = chopSlashes(qEnvironmentVariable("UMP_TMDB_BASE"));
+    if (m_api.isEmpty())
+        m_api = relay.isEmpty() ? QStringLiteral("https://api.themoviedb.org/3") : relay + QStringLiteral("/tmdb/3");
+    m_img = chopSlashes(qEnvironmentVariable("UMP_TMDB_IMG"));
+    if (m_img.isEmpty())
+        m_img = relay.isEmpty() ? QStringLiteral("https://image.tmdb.org/t/p") : relay + QStringLiteral("/img/t/p");
+    m_viaRelay = !relay.isEmpty() && m_api.startsWith(relay);
+    m_sendKey = !m_viaRelay && !m_key.isEmpty();
+    // NB: TMDB is reached DIRECTLY (Qt's default system proxy = direct here). It must
+    // NOT be forced through the OpenVPN proxy — that proxy 500s the TMDB CONNECT. The
+    // only thing that blocks TMDB on this machine is AdGuard's DNS filter resolving
+    // api.themoviedb.org / image.tmdb.org to 127.0.0.1; allow-list them in AdGuard.
+    // The relay sidesteps all of that: it is a plain-HTTP host on the home VPS.
+}
+
+bool Tmdb::enabled() const
+{
+    return !m_key.isEmpty() || m_viaRelay ||
+        (!umpGatewayBase().isEmpty() && umpSetting("publicTmdb",false).toBool());
+}
+
+QString Tmdb::apiUrl(const QString &path, const QList<QPair<QString, QString>> &params) const
+{
+    QStringList parts;
+    if (m_sendKey)
+        parts << QStringLiteral("api_key=") + m_key;
+    for (const auto &p : params)
+        parts << p.first + QLatin1Char('=') + QString::fromLatin1(QUrl::toPercentEncoding(p.second));
+    const QString api = (!umpGatewayBase().isEmpty() && umpSetting("publicTmdb",false).toBool())
+        ? umpGatewayBase() + "/api/public/tmdb" : m_api;
+    return parts.isEmpty() ? api + path : api + path + QLatin1Char('?') + parts.join(QLatin1Char('&'));
+}
+
+void Tmdb::getJson(const QString &url, std::function<void(const QJsonObject &, bool ok)> cb,
+                   QNetworkRequest::Priority priority)
+{
+    QNetworkRequest req((QUrl(url)));
+    if (!umpGatewayBase().isEmpty() && url.startsWith(umpGatewayBase() + "/api/public/tmdb/")) applyGatewayAuth(req);
+    req.setRawHeader("Accept", "application/json");
+    // Qt's HTTP connection keeps per-priority queues: a person search the user is waiting on must
+    // not sit behind a screenful of cover backfills to the same host (L7).
+    req.setPriority(priority);
+    req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+    req.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
+    // Bounded: a relay or TMDB that accepts the connection and then says nothing must not leave a
+    // stills request (and every caller queued behind it) waiting for the platform's default timeout.
+    req.setTransferTimeout(15000);
+    QNetworkReply *reply = m_nam->get(req);
+    QObject::connect(reply, &QNetworkReply::finished, this, [reply, cb]() {
+        QJsonObject obj;
+        bool ok = false;
+        if (reply->error() == QNetworkReply::NoError) {
+            const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+            if (doc.isObject()) { obj = doc.object(); ok = true; }
+        } else if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 404) {
+            // A definitive "no such thing" (the relay passes TMDB's 404 through as 404, and network
+            // trouble as 5xx): an answer, so it may be cached as a negative.
+            ok = true;
+        }
+        reply->deleteLater();
+        cb(obj, ok);
+    });
+}
+
+// Pull poster_path out of a /search (results[]) or /find (tv_results[]/movie_results[]) body.
+static QString posterPathFrom(const QJsonObject &o, bool isTv)
+{
+    auto first = [&](const char *key) -> QJsonObject {
+        const QJsonArray a = o.value(QLatin1String(key)).toArray();
+        return a.isEmpty() ? QJsonObject() : a.first().toObject();
+    };
+    QJsonObject hit;
+    if (o.contains(QStringLiteral("results")))
+        hit = first("results");
+    else {
+        hit = first(isTv ? "tv_results" : "movie_results");
+        if (hit.isEmpty()) hit = first(isTv ? "movie_results" : "tv_results");
+    }
+    return hit.value(QStringLiteral("poster_path")).toString();
+}
+
+void Tmdb::fetchPoster(const QString &key, const QString &title, int year,
+                       const QString &imdbId, bool isTv)
+{
+    if (!enabled())
+        return;
+    if (m_posterCache.contains(key)) {
+        // Known: hand it out. In flight or known-empty (both stored as ""): say nothing — every
+        // listener ignores an empty url anyway, and the old synchronous "" was a broadcast to every
+        // cover on screen for nothing (L11). The in-flight request answers them all when it lands.
+        const QString known = m_posterCache.value(key);
+        if (!known.isEmpty())
+            emit posterReady(key, known);
+        return;
+    }
+    if (title.isEmpty() && imdbId.isEmpty())
+        return;
+    // Mark in-flight (empty) so rapid re-binds don't fire duplicate requests.
+    m_posterCache.insert(key, QString());
+
+    QString url;
+    if (!imdbId.isEmpty()) {
+        url = apiUrl(QStringLiteral("/find/") + QString::fromLatin1(QUrl::toPercentEncoding(imdbId)),
+                     {{QStringLiteral("external_source"), QStringLiteral("imdb_id")},
+                      {QStringLiteral("language"), QStringLiteral("ru-RU")}});
+    } else {
+        QList<QPair<QString, QString>> q{{QStringLiteral("query"), title},
+                                         {QStringLiteral("language"), QStringLiteral("ru-RU")}};
+        if (year > 0)
+            q.append({isTv ? QStringLiteral("first_air_date_year") : QStringLiteral("primary_release_year"),
+                      QString::number(year)});
+        url = apiUrl(QStringLiteral("/search/") + (isTv ? QStringLiteral("tv") : QStringLiteral("movie")), q);
+    }
+    getJson(url, [this, key, isTv](const QJsonObject &o, bool ok) {
+        if (!ok) {
+            // The request never landed (TMDB unreachable without the VPN, a timeout, a rate-limit).
+            // Drop the in-flight marker instead of caching the failure: keeping it would make
+            // fetchPoster() return the empty "no poster" value forever, so one bad moment blanked
+            // that cover for the whole session and only an app restart brought it back.
+            m_posterCache.remove(key);
+            emit posterReady(key, QString());        // caller falls back to its gradient for now
+            return;
+        }
+        const QString p = posterPathFrom(o, isTv);
+        const QString full = p.isEmpty() ? QString() : (m_img + QStringLiteral("/w500") + p);
+        m_posterCache.insert(key, full);             // a real answer (even "none") is worth remembering
+        emit posterReady(key, full);
+    }, QNetworkRequest::LowPriority);
+}
+
+void Tmdb::resolveTvId(const QString &title, int year, const QString &imdbId,
+                       std::function<void(int id, bool ok)> cb)
+{
+    const QString idKey = !imdbId.isEmpty() ? (QStringLiteral("imdb:") + imdbId)
+                                            : (QStringLiteral("q:") + title + QLatin1Char('|') + QString::number(year));
+    if (m_idCache.contains(idKey)) { cb(m_idCache.value(idKey), true); return; }
+
+    // Only a real answer is cached; a failed request reports ok=false to THIS caller and leaves the
+    // cache empty, so the next caller retries rather than inheriting a transient "not on TMDB".
+    auto store = [this, idKey, cb](int id, bool ok) { if (ok) m_idCache.insert(idKey, id); cb(id, ok); };
+
+    if (!imdbId.isEmpty()) {
+        // The tconst is exact — the gateway returns it for umedia refs it could match, and
+        // ProgressStore keeps it with the history — so it always beats a title search.
+        const QString url = apiUrl(QStringLiteral("/find/") + QString::fromLatin1(QUrl::toPercentEncoding(imdbId)),
+                                   {{QStringLiteral("external_source"), QStringLiteral("imdb_id")}});
+        getJson(url, [store](const QJsonObject &o, bool ok) {
+            const QJsonArray tv = o.value(QStringLiteral("tv_results")).toArray();
+            store(tv.isEmpty() ? 0 : tv.first().toObject().value(QStringLiteral("id")).toInt(), ok);
+        });
+        return;
+    }
+    if (title.trimmed().isEmpty()) { cb(0, true); return; }   // nothing to ask with — a settled "no"
+    // umedia names a show «Бункер / Укрытие» (both Russian release titles); TMDB knows it as one of
+    // them. Ask with the full name first (TMDB's alternative titles often catch it), then with each
+    // part on its own.
+    QStringList names{title.trimmed()};
+    for (const QString &part : title.split(QLatin1Char('/'), Qt::SkipEmptyParts)) {
+        const QString p = part.trimmed();
+        if (!p.isEmpty() && !names.contains(p)) names << p;
+    }
+    searchTvId(names, 0, names, year, store);
+}
+
+void Tmdb::searchTvId(const QStringList &queries, int idx, const QStringList &names, int year,
+                      std::function<void(int id, bool ok)> cb)
+{
+    if (idx >= queries.size()) { cb(0, true); return; }   // every query answered, none matched
+    // No first_air_date_year filter: umedia's year is routinely one off TMDB's first-air year, and the
+    // filter turns that into zero results. The year is used for ranking below instead.
+    const QString url = apiUrl(QStringLiteral("/search/tv"), {{QStringLiteral("query"), queries.at(idx)},
+                                                              {QStringLiteral("language"), QStringLiteral("ru-RU")}});
+    getJson(url, [this, queries, idx, names, year, cb](const QJsonObject &o, bool ok) {
+        if (!ok) { cb(0, false); return; }
+        QSet<QString> keys;
+        for (const QString &n : names) keys.insert(matchKey(n));
+        // Best hit: an exact name match (Russian or original) outranks a year match, which outranks
+        // TMDB's own popularity order. «Похищенная» 2025 has three 2025 namesakes on TMDB — only
+        // the exact-name one is the show (verified 23.09.2026: 229213 «Похищенная невеста» is first).
+        int bestId = 0, bestScore = -1;
+        const QJsonArray results = o.value(QStringLiteral("results")).toArray();
+        for (const QJsonValue &v : results) {
+            const QJsonObject r = v.toObject();
+            int score = 0;
+            if (keys.contains(matchKey(r.value(QStringLiteral("name")).toString()))
+                || keys.contains(matchKey(r.value(QStringLiteral("original_name")).toString())))
+                score += 2;
+            const int ry = r.value(QStringLiteral("first_air_date")).toString().left(4).toInt();
+            if (year > 0 && ry > 0) {
+                if (std::abs(ry - year) <= 1) score += 1;
+                else score -= 3;   // a namesake from another decade is a different show
+            }
+            if (score > bestScore) { bestScore = score; bestId = r.value(QStringLiteral("id")).toInt(); }
+        }
+        // Accept an exact name or an agreeing year; with no year of our own to disagree with, TMDB's
+        // top hit. A hit that only contradicts us is not taken — the next query may do better.
+        if (bestId > 0 && (bestScore >= 1 || (year <= 0 && bestScore >= 0))) { cb(bestId, true); return; }
+        searchTvId(queries, idx + 1, names, year, cb);
+    });
+}
+
+void Tmdb::fetchSeasonStills(const QString &titleId, const QString &title, int year,
+                             const QString &imdbId, int season)
+{
+    if (!enabled())
+        return;
+    // Scope the cache key by imdbId (identity), not just the opaque titleId, so two shows can never
+    // share a stills slot. Every emit echoes imdbId so the consumer can reject a cross-title delivery.
+    const QString cacheKey = imdbId + QLatin1Char('|') + titleId + QLatin1Char('|') + QString::number(season);
+    if (m_stillsCache.contains(cacheKey)) {
+        // Delivered on the next turn of the event loop, never from inside this call: callers ask
+        // while BUILDING the list the answer patches (HomeScreen.buildContinue, a binding), and a
+        // synchronous emit patched the old list, which the caller then overwrote with the new one —
+        // the cached frames and names were lost on every rebuild.
+        const QVariantMap c = m_stillsCache.value(cacheKey);
+        QMetaObject::invokeMethod(this, [this, titleId, imdbId, season, c] {
+            emit seasonStillsReady(titleId, imdbId, season, c.value(QStringLiteral("stills")).toMap(),
+                                   c.value(QStringLiteral("names")).toMap());
+        }, Qt::QueuedConnection);
+        return;
+    }
+    // A request for this exact key is already running: queue this caller so it ALSO gets the delivery
+    // (Component.onCompleted + onTidChanged, or fast A->B->A nav, all resolve to the same S1 key).
+    if (m_stillsWaiters.contains(cacheKey)) {
+        m_stillsWaiters[cacheKey].append({ titleId, imdbId, season });
+        return;
+    }
+    m_stillsWaiters.insert(cacheKey, { { titleId, imdbId, season } });
+    // Deliver to every queued caller. Cached only when the answer is real (`ok`): a failed lookup must
+    // leave the slot empty so re-opening the title retries, instead of pinning this season to
+    // still-less for the session (its episodes then fall back to the show poster).
+    auto settle = [this, cacheKey](const QVariantMap &stills, const QVariantMap &names, bool ok) {
+        if (ok) m_stillsCache.insert(cacheKey, QVariantMap{{QStringLiteral("stills"), stills},
+                                                           {QStringLiteral("names"), names}});
+        const auto reqs = m_stillsWaiters.take(cacheKey);
+        for (const StillsReq &r : reqs) emit seasonStillsReady(r.titleId, r.imdbId, r.season, stills, names);
+    };
+    resolveTvId(title, year, imdbId, [this, season, settle](int tvId, bool ok) {
+        if (tvId <= 0) { settle(QVariantMap(), QVariantMap(), ok); return; }
+        // language=ru-RU: the same request that carries the stills also carries the Russian episode
+        // names, which is what turns «Сверхъестественное s09e01 LostFilm» into «Я думаю, я смогу».
+        const QString url = apiUrl(QStringLiteral("/tv/") + QString::number(tvId) + QStringLiteral("/season/")
+                                   + QString::number(season), {{QStringLiteral("language"), QStringLiteral("ru-RU")}});
+        getJson(url, [this, settle](const QJsonObject &o, bool gok) {
+            QVariantMap stills, names;
+            for (const QJsonValue &v : o.value(QStringLiteral("episodes")).toArray()) {
+                const QJsonObject e = v.toObject();
+                const int n = e.value(QStringLiteral("episode_number")).toInt(-1);
+                if (n < 0) continue;
+                const QString sp = e.value(QStringLiteral("still_path")).toString();
+                if (!sp.isEmpty())
+                    stills.insert(QString::number(n), m_img + QStringLiteral("/w300") + sp);
+                const QString nm = e.value(QStringLiteral("name")).toString().trimmed();
+                if (!isPlaceholderEpisodeName(nm))
+                    names.insert(QString::number(n), nm);
+            }
+            settle(stills, names, gok);
+        });
+    });
+}
+
+// #3: latest-season info + a landscape (16:9) backdrop for the Home "new season" hero.
+void Tmdb::fetchLatestSeason(const QString &key, const QString &title, int year, const QString &imdbId)
+{
+    if (!enabled()) return;
+    if (m_latestSeasonCache.contains(key)) { emit latestSeasonReady(key, m_latestSeasonCache.value(key)); return; }
+    resolveTvId(title, year, imdbId, [this, key](int tvId, bool ok) {
+        if (tvId <= 0) {
+            const QVariantMap none;
+            if (ok) m_latestSeasonCache.insert(key, none);   // !ok → retry on the next Home build
+            emit latestSeasonReady(key, none);
+            return;
+        }
+        getJson(apiUrl(QStringLiteral("/tv/") + QString::number(tvId)),
+                [this, key, tvId](const QJsonObject &o, bool ok) {
+            if (!ok) { emit latestSeasonReady(key, QVariantMap()); return; }   // uncached: retry later
+            int bestNum = -1; QString bestDate;
+            for (const QJsonValue &v : o.value(QStringLiteral("seasons")).toArray()) {
+                const QJsonObject s = v.toObject();
+                const int n = s.value(QStringLiteral("season_number")).toInt(-1);   // skip specials (0)
+                const QString d = s.value(QStringLiteral("air_date")).toString();
+                if (n > 0 && !d.isEmpty() && n > bestNum) { bestNum = n; bestDate = d; }
+            }
+            QVariantMap info;
+            info.insert(QStringLiteral("seasonNumber"), bestNum);
+            info.insert(QStringLiteral("airDate"), bestDate);
+            bool isRecent = false;
+            if (!bestDate.isEmpty()) {
+                const QDate d = QDate::fromString(bestDate, QStringLiteral("yyyy-MM-dd"));
+                if (d.isValid()) { const qint64 days = d.daysTo(QDate::currentDate()); isRecent = (days >= -31 && days <= 31); }
+            }
+            info.insert(QStringLiteral("isRecent"), isRecent);
+            // Landscape backdrop only (never a portrait poster for the wide hero); "" → caller keeps poster.
+            getJson(apiUrl(QStringLiteral("/tv/") + QString::number(tvId) + QStringLiteral("/images")),
+                    [this, key, info](const QJsonObject &img, bool ok) mutable {
+                QString land;
+                for (const QJsonValue &v : img.value(QStringLiteral("backdrops")).toArray()) {
+                    const QJsonObject b = v.toObject();
+                    if (b.value(QStringLiteral("aspect_ratio")).toDouble() >= 1.5) {
+                        land = m_img + QStringLiteral("/w780") + b.value(QStringLiteral("file_path")).toString();
+                        break;
+                    }
+                }
+                info.insert(QStringLiteral("landscapeUrl"), land);
+                if (ok) m_latestSeasonCache.insert(key, info);   // !ok → the hero keeps its poster, and retries
+                emit latestSeasonReady(key, info);
+            });
+        });
+    });
+}
+
+// #9: person (actor/director) search — top matches by popularity.
+void Tmdb::searchPerson(const QString &key, const QString &query)
+{
+    if (!enabled()) return;
+    // Case- and padding-insensitive: the chip «Брат» and the keyboard's «брат» are one search.
+    const QString ck = key.trimmed().toLower();
+    if (m_personsCache.contains(ck)) {
+        const QVariantList cached = m_personsCache.value(ck);
+        QMetaObject::invokeMethod(this, [this, key, cached] { emit personsReady(key, cached); },
+                                  Qt::QueuedConnection);
+        return;
+    }
+    const QString url = apiUrl(QStringLiteral("/search/person"), {{QStringLiteral("query"), query}});
+    getJson(url, [this, key, ck](const QJsonObject &o, bool ok) {
+        if (!ok) { emit personsReady(key, QVariantList()); return; }   // uncached: the next search retries
+        QVariantList persons;
+        for (const QJsonValue &v : o.value(QStringLiteral("results")).toArray()) {
+            const QJsonObject p = v.toObject();
+            QVariantMap m;
+            m.insert(QStringLiteral("id"), p.value(QStringLiteral("id")).toInt());
+            m.insert(QStringLiteral("name"), p.value(QStringLiteral("name")).toString());
+            const QString dept = p.value(QStringLiteral("known_for_department")).toString();
+            m.insert(QStringLiteral("role"), dept == QLatin1String("Directing") ? QStringLiteral("Режиссёр")
+                                           : dept == QLatin1String("Writing")   ? QStringLiteral("Сценарист")
+                                           : dept == QLatin1String("Sound")     ? QStringLiteral("Композитор")
+                                           : QStringLiteral("Актёр"));
+            const QString pp = p.value(QStringLiteral("profile_path")).toString();
+            m.insert(QStringLiteral("profile"), pp.isEmpty() ? QString() : (m_img + QStringLiteral("/w185") + pp));
+            m.insert(QStringLiteral("popularity"), p.value(QStringLiteral("popularity")).toDouble());
+            persons.append(m);
+            if (persons.size() >= 10) break;                 // TMDB already returns these popularity-sorted
+        }
+        m_personsCache.insert(ck, persons);
+        emit personsReady(key, persons);
+    }, QNetworkRequest::HighPriority);
+}
+
+// #9: a person's filmography as Poster-shaped credit cards (dedup by media+id, popularity-sorted, capped).
+void Tmdb::fetchPersonCredits(const QString &key, int personId)
+{
+    if (!enabled()) return;
+    if (m_creditsCache.contains(personId)) {
+        const QVariantList cached = m_creditsCache.value(personId);
+        QMetaObject::invokeMethod(this, [this, key, cached] { emit personCreditsReady(key, cached, true); },
+                                  Qt::QueuedConnection);
+        return;
+    }
+    const QString url = apiUrl(QStringLiteral("/person/") + QString::number(personId) + QStringLiteral("/combined_credits"),
+                               {{QStringLiteral("language"), QStringLiteral("ru-RU")}});
+    getJson(url, [this, key, personId](const QJsonObject &o, bool ok) {
+        // Uncached, and said so: the overlay shows «не удалось загрузить роли» instead of an empty
+        // filmography, and reopening the person retries.
+        if (!ok) { emit personCreditsReady(key, QVariantList(), false); return; }
+        QHash<QString, QVariantMap> byId;                    // "tv_<id>"/"movie_<id>" -> card (dedup)
+        auto add = [&](const QJsonArray &arr) {
+            for (const QJsonValue &v : arr) {
+                const QJsonObject c = v.toObject();
+                const QString mt = c.value(QStringLiteral("media_type")).toString();
+                if (mt != QLatin1String("tv") && mt != QLatin1String("movie")) continue;
+                const bool isTv = (mt == QLatin1String("tv"));
+                const int tmdbId = c.value(QStringLiteral("id")).toInt();
+                const QString ck = mt + QLatin1Char('_') + QString::number(tmdbId);
+                if (byId.contains(ck)) continue;
+                const QString title = isTv ? c.value(QStringLiteral("name")).toString()
+                                           : c.value(QStringLiteral("title")).toString();
+                if (title.isEmpty()) continue;
+                const QString date = isTv ? c.value(QStringLiteral("first_air_date")).toString()
+                                          : c.value(QStringLiteral("release_date")).toString();
+                const QString pp = c.value(QStringLiteral("poster_path")).toString();
+                QVariantMap m;
+                m.insert(QStringLiteral("id"), QStringLiteral("tmdb_") + ck);
+                m.insert(QStringLiteral("title"), title);
+                m.insert(QStringLiteral("type"), isTv ? QStringLiteral("series") : QStringLiteral("movie"));
+                m.insert(QStringLiteral("year"), date.left(4).toInt());
+                m.insert(QStringLiteral("imdb"), c.value(QStringLiteral("vote_average")).toDouble());
+                m.insert(QStringLiteral("poster"), pp.isEmpty() ? QString() : (m_img + QStringLiteral("/w500") + pp));
+                m.insert(QStringLiteral("available"), false);   // discovery until resolved to a playable source
+                m.insert(QStringLiteral("imdbId"), QString());
+                m.insert(QStringLiteral("_pop"), c.value(QStringLiteral("popularity")).toDouble());
+                byId.insert(ck, m);
+            }
+        };
+        add(o.value(QStringLiteral("cast")).toArray());
+        add(o.value(QStringLiteral("crew")).toArray());
+        QVariantList credits;
+        for (const QVariantMap &m : byId) credits.append(m);
+        std::sort(credits.begin(), credits.end(), [](const QVariant &a, const QVariant &b) {
+            return a.toMap().value(QStringLiteral("_pop")).toDouble() > b.toMap().value(QStringLiteral("_pop")).toDouble();
+        });
+        if (credits.size() > 30) credits = credits.mid(0, 30);
+        m_creditsCache.insert(personId, credits);
+        emit personCreditsReady(key, credits, true);
+    }, QNetworkRequest::HighPriority);
+}

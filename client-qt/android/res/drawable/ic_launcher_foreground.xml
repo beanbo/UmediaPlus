@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Adaptive-icon foreground: the Umedia+ mark (open "U" cup + orange dot) traced from
+    Design/"Logo Assets.html" (viewBox 0 0 120 120). The group transform maps the mark's
+    bounding box (x 30..90, y 16..99 once the 16-wide round stroke is accounted for) into the
+    72dp safe zone of the 108dp adaptive canvas: scale 0.70, centred on (54,54).
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.7"
+        android:scaleY="0.7"
+        android:translateX="12"
+        android:translateY="13.75">
+        <path
+            android:pathData="M38,47 V69 A22,22 0 0 0 82,69 V47"
+            android:strokeColor="#F4F6FB"
+            android:strokeWidth="16"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M51,25 a9,9 0 1,0 18,0 a9,9 0 1,0 -18,0"
+            android:fillColor="#FF7A18" />
+    </group>
+</vector>

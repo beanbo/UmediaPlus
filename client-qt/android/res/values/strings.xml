@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Launcher name. Without this the manifest kept Qt's %%INSERT_APP_NAME%% placeholder, which
+    androiddeployqt fills with the CMake target name ("umediaplus_client") — it reads like a file,
+    not an app. Keep the label here so both <application> and <activity> share one source.
+-->
+<resources>
+    <string name="app_name">Umedia+</string>
+    <!-- Kids mode's door (UmpGuard): its name and description in the TV's accessibility settings. -->
+    <string name="guard_label">Umedia+: кнопки пульта</string>
+    <string name="guard_description">Кнопка «Домой» открывает главную Umedia+ (если подержать — главный экран телевизора), кнопка голоса в Umedia+ — пока держите, Трой слушает. В детском режиме «Домой» не выпускает из Umedia+, а другие приложения не открываются. Содержимое экрана служба не читает: видит только нажатые кнопки и какое приложение открылось.</string>
+</resources>

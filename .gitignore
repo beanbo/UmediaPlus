@@ -1,0 +1,15 @@
+/build*/
+/dist/
+/third_party/vlc-android/
+/third_party/vlc-3.0.21/
+/third_party/vlc-4.0.0/
+/third_party/android_openssl/
+/client-qt/android/libs/
+/client-qt/build*/
+/.env
+*.env
+*.keystore
+*.jks
+*.apk
+*.log
+__pycache__/

@@ -1,0 +1,12 @@
+* text=auto
+*.cmd text eol=crlf
+*.cpp text eol=lf
+*.h text eol=lf
+*.qml text eol=lf
+*.js text eol=lf
+*.java text eol=lf
+*.cmake text eol=lf
+*.png binary
+*.ttf binary
+*.mp4 binary
+*.webm binary
