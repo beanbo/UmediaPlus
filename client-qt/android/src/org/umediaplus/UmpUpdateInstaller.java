@@ -8,7 +8,9 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
+import android.content.res.Configuration;
 import android.net.Uri;
+import android.os.Build;
 
 import androidx.core.content.FileProvider;
 
@@ -22,6 +24,16 @@ public final class UmpUpdateInstaller {
 
     // Give the system installer temporary read access to a single file in the update cache.
     public static final class Files extends FileProvider {}
+
+    public static boolean prefersArmv7(Context context) {
+        if (Build.SUPPORTED_64_BIT_ABIS.length != 0 || Build.SUPPORTED_ABIS.length == 0
+                || !"armeabi-v7a".equals(Build.SUPPORTED_ABIS[0])) {
+            return false;
+        }
+        int deviceMode = context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK;
+        return deviceMode == Configuration.UI_MODE_TYPE_TELEVISION
+                || context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+    }
 
     private static File apk(Context context, String path) throws IOException {
         File dir = new File(context.getCacheDir(), "updates").getCanonicalFile();

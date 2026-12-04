@@ -36,8 +36,8 @@ else()
     set(UMP_DEBUG_TOOLS_INT 0)
 endif()
 # Use the same release version in the manifest and in the native library on every ABI.
-set(UMP_VERSION_CODE "131")
-set(UMP_VERSION_NAME "1.45.3")
+set(UMP_VERSION_CODE "132")
+set(UMP_VERSION_NAME "1.45.4")
 configure_file(config.h.in config.h @ONLY)
 
 qt_add_executable(umediaplus_client

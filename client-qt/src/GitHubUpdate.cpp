@@ -37,9 +37,9 @@ struct Download {
 } // namespace
 
 GitHubUpdate::GitHubUpdate(QNetworkAccessManager &network, QString installedVersion, QString directory,
-                           InspectApk inspect, QObject *parent)
+                           InspectApk inspect, ApkVariant preferredVariant, QObject *parent)
     : QObject(parent), m_network(network), m_installed(std::move(installedVersion)),
-      m_directory(std::move(directory)), m_inspect(std::move(inspect))
+      m_directory(std::move(directory)), m_inspect(std::move(inspect)), m_preferredVariant(preferredVariant)
 {
     QFile cache(metadataFile());
     if (cache.open(QIODevice::ReadOnly) && cache.size() <= metadataLimit) {
@@ -50,7 +50,7 @@ GitHubUpdate::GitHubUpdate(QNetworkAccessManager &network, QString installedVers
     }
 }
 
-std::optional<GitHubUpdate::Release> GitHubUpdate::parse(const QByteArray &body)
+std::optional<GitHubUpdate::Release> GitHubUpdate::parse(const QByteArray &body) const
 {
     const auto json = QJsonDocument::fromJson(body).object();
     const QString tag = json.value("tag_name").toString();
@@ -58,17 +58,23 @@ std::optional<GitHubUpdate::Release> GitHubUpdate::parse(const QByteArray &body)
     static const QRegularExpression sha256(QStringLiteral("^sha256:([a-fA-F0-9]{64})$"));
     if (!stable.match(tag).hasMatch() || json.value("draft").toBool(true) || json.value("prerelease").toBool(true))
         return {};
-    const QString expected = assetRoot + tag + "/UmediaPlus-TV.apk";
     const auto assets = json.value("assets").toArray();
-    for (const auto &item : assets) {
-        const auto asset = item.toObject();
-        if (asset.value("name") != "UmediaPlus-TV.apk" || asset.value("state") != "uploaded") continue;
-        const auto hash = sha256.match(asset.value("digest").toString());
-        const qint64 size = asset.value("size").toInteger();
-        if (!hash.hasMatch() || size <= 0 || asset.value("browser_download_url").toString() != expected) return {};
-        return Release{tag.mid(1), QUrl(expected), QByteArray::fromHex(hash.captured(1).toLatin1()), size};
+    const auto findApk = [&](const QString &name) -> std::optional<Release> {
+        const QString expected = assetRoot + tag + '/' + name;
+        for (const auto &item : assets) {
+            const auto asset = item.toObject();
+            if (asset.value("name") != name || asset.value("state") != "uploaded") continue;
+            const auto hash = sha256.match(asset.value("digest").toString());
+            const qint64 size = asset.value("size").toInteger();
+            if (!hash.hasMatch() || size <= 0 || asset.value("browser_download_url").toString() != expected) return {};
+            return Release{tag.mid(1), QUrl(expected), QByteArray::fromHex(hash.captured(1).toLatin1()), size};
+        }
+        return {};
+    };
+    if (m_preferredVariant == ApkVariant::Armv7) {
+        if (auto compact = findApk(QStringLiteral("UmediaPlus-TV-armv7.apk"))) return compact;
     }
-    return {};
+    return findApk(QStringLiteral("UmediaPlus-TV.apk"));
 }
 
 bool GitHubUpdate::acceptsRedirect(const QUrl &url)
@@ -87,12 +93,18 @@ QString GitHubUpdate::fileFor(const Release &release) const
 
 void GitHubUpdate::adopt(const Release &release)
 {
-    if (m_offer && m_offer->digest != release.digest) QFile::remove(fileFor(*m_offer));
     const auto remote = QVersionNumber::fromString(release.version);
-    if (remote <= QVersionNumber::fromString(m_installed)) {
+    const bool newer = remote > QVersionNumber::fromString(m_installed);
+    const QString keep = newer ? QFileInfo(fileFor(release)).fileName() : QString();
+    QDir downloads(m_directory);
+    static const QRegularExpression cachedApk(QStringLiteral("^[a-f0-9]{64}\\.apk$"));
+    // Older clients may have cached the universal file for the same release.
+    for (const QString &file : downloads.entryList({"*.apk"}, QDir::Files | QDir::NoSymLinks)) {
+        if (file != keep && cachedApk.match(file).hasMatch()) downloads.remove(file);
+    }
+    if (!newer) {
         m_offer.reset();
         m_cachedFile = false;
-        QFile::remove(fileFor(release)); // The previous installation can leave its verified download here.
         m_status = tr("Установлена версия %1. Обновлений нет.").arg(m_installed);
         return;
     }

@@ -24,7 +24,12 @@ Updater::Updater(QObject *parent) : QObject(parent)
 {
 #ifdef Q_OS_ANDROID
     const auto cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
-    m_updates = std::make_unique<GitHubUpdate>(m_nam, QStringLiteral(UMP_VERSION_NAME), QDir(cache).filePath("updates"), inspectApk);
+    const auto context = QNativeInterface::QAndroidApplication::context();
+    const bool preferArmv7 = context.isValid() && QJniObject::callStaticMethod<jboolean>(
+        installer, "prefersArmv7", "(Landroid/content/Context;)Z", context.object());
+    const auto variant = preferArmv7 ? GitHubUpdate::ApkVariant::Armv7 : GitHubUpdate::ApkVariant::Universal;
+    m_updates = std::make_unique<GitHubUpdate>(m_nam, QStringLiteral(UMP_VERSION_NAME),
+        QDir(cache).filePath("updates"), inspectApk, variant);
     connect(m_updates.get(), &GitHubUpdate::changed, this, &Updater::changed);
     connect(m_updates.get(), &GitHubUpdate::notice, this, &Updater::updateNotice);
     connect(m_updates.get(), &GitHubUpdate::installRequested, this, [this](const QString &file, const QUrl &origin) {

@@ -10,8 +10,9 @@ class GitHubUpdate : public QObject {
     Q_OBJECT
 public:
     using InspectApk = std::function<QString(const QString &path, const QString &version)>;
+    enum class ApkVariant { Universal, Armv7 };
     GitHubUpdate(QNetworkAccessManager &network, QString installedVersion, QString directory,
-                 InspectApk inspect, QObject *parent = nullptr);
+                 InspectApk inspect, ApkVariant preferredVariant = ApkVariant::Universal, QObject *parent = nullptr);
 
     bool hasUpdate() const { return m_offer.has_value(); }
     bool busy() const { return m_stage == Stage::Download || m_stage == Stage::Verify; }
@@ -35,7 +36,7 @@ private:
         qint64 size;
     };
     enum class Stage { Idle, Check, Download, Verify };
-    static std::optional<Release> parse(const QByteArray &body);
+    std::optional<Release> parse(const QByteArray &body) const;
     static bool acceptsRedirect(const QUrl &url);
     QString fileFor(const Release &release) const;
     QString metadataFile() const;
@@ -49,6 +50,7 @@ private:
     const QString m_installed;
     const QString m_directory;
     const InspectApk m_inspect;
+    const ApkVariant m_preferredVariant;
     std::optional<Release> m_offer;
     Stage m_stage = Stage::Idle;
     bool m_cachedFile = false;
