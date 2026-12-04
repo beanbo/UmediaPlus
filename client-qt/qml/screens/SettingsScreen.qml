@@ -34,7 +34,7 @@ Item {
         { key: "ip", group: "general", cells: 1 },
         { key: "fullscreen", group: "general", cells: 1 },
         { key: "hideWatched", group: "general", cells: 1 },
-        { key: "decode", group: "general", cells: 1 },
+        { key: "decode", group: "general", cells: Settings.exoOnly ? 0 : 1 },
         { key: "diagnostic", group: "general", cells: 1 },
         { key: "largeText", group: "general", cells: 1 },
         { key: "reduceMotion", group: "general", cells: 1 },
@@ -45,7 +45,7 @@ Item {
         { key: "rebuild", group: "side", cells: 1 },
         { key: "direct", group: "side", cells: 1 },
         { key: "update", group: "side", cells: Updater.available ? 1 : 0 },
-        { key: "engine", group: "side", cells: isAndroid ? 1 : 0 },
+        { key: "engine", group: "side", cells: isAndroid && !Settings.exoOnly ? 1 : 0 },
         { key: "voice", group: "side", cells: isAndroid ? 1 : 0 },
         { key: "voices", group: "side", cells: 0 },
         { key: "restart", group: "side", cells: 1 }
@@ -261,8 +261,9 @@ Item {
                     font.family: Theme.font; font.weight: 500; font.pixelSize: 13
                 }
 
-                Item { width: 1; height: 18 }
+                Item { width: 1; height: Settings.exoOnly ? 0 : 18 }
                 Rectangle {
+                    visible: !Settings.exoOnly
                     anchors.horizontalCenter: parent.horizontalCenter
                     height: 50; width: engT.implicitWidth + 48; radius: 12
                     opacity: st.isAndroid ? 1.0 : 0.4
@@ -283,6 +284,7 @@ Item {
                 }
                 Item { width: 1; height: 6 }
                 Text {
+                    visible: !Settings.exoOnly
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 300; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
                     text: !st.isAndroid ? "Только на Android TV — на компьютере всегда VLC"
@@ -549,6 +551,7 @@ Item {
                         // path and the only output of the ExoPlayer engine (row 18). Turning it ON needs
                         // an app restart — the window's translucency is decided at startup (main.cpp).
                         SettingRow {
+                            visible: !Settings.exoOnly
                             icon: "sparkles"; label: "Аппаратное декодирование"
                             sub: "Видео идёт на видеослой ТВ: работает его процессор улучшения, картинка в родном разрешении панели · включение применится после перезапуска приложения"
                             focused: st.isFoc("decode")

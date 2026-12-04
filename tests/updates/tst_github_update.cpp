@@ -18,11 +18,11 @@ const QByteArray apk("signed test content");
 const QString urlRoot("https://github.com/beanbo/UmediaPlus/releases/download/");
 
 QJsonObject manifest(const QString &version = "1.10.0") {
-    const QString tag = "v" + version;
+    const QString tag = "android6-v" + version;
     const auto digest = QCryptographicHash::hash(apk,QCryptographicHash::Sha256).toHex();
-    QJsonObject asset{{"name","UmediaPlus-TV.apk"},{"state","uploaded"},{"size",apk.size()},
-                      {"digest","sha256:" + QString::fromLatin1(digest)},{"browser_download_url",urlRoot + tag + "/UmediaPlus-TV.apk"}};
-    return {{"tag_name",tag},{"draft",false},{"prerelease",false},{"assets",QJsonArray{asset}}};
+    QJsonObject asset{{"name","UmediaPlus-Android6.apk"},{"state","uploaded"},{"size",apk.size()},
+                      {"digest","sha256:" + QString::fromLatin1(digest)},{"browser_download_url",urlRoot + tag + "/UmediaPlus-Android6.apk"}};
+    return {{"tag_name",tag},{"draft",false},{"prerelease",true},{"assets",QJsonArray{asset}}};
 }
 
 class Reply final : public QNetworkReply {
@@ -64,13 +64,17 @@ private:
 class Network final : public QNetworkAccessManager {
 public:
     QJsonObject release = manifest();
+    QJsonArray otherReleases;
     QByteArray content = apk;
     int checks = 0, downloads = 0, metadataStatus = 200, downloadStatus = 200;
     QUrl redirect;
 protected:
     QNetworkReply *createRequest(Operation, const QNetworkRequest &req,QIODevice *) override {
         if (req.url().host()=="api.github.com") {
-            ++checks;return new Reply(req,QJsonDocument(release).toJson(),metadataStatus,{},this);
+            ++checks;
+            QJsonArray feed = otherReleases;
+            feed.append(release);
+            return new Reply(req,QJsonDocument(feed).toJson(),metadataStatus,{},this);
         }
         ++downloads;return new Reply(req,content,downloadStatus,redirect,this);
     }
@@ -94,19 +98,32 @@ private slots:
         QTRY_COMPARE(net.checks,2); QTRY_VERIFY(!upgraded.actionLabel().contains("…"));
         QVERIFY(!upgraded.hasUpdate()); QCOMPARE(net.downloads,0);
     }
+    void selectsLatestLegacyRelease() {
+        QTemporaryDir dir;
+        Network net;
+        auto regular = manifest("9.0.0");
+        regular["tag_name"] = "v9.0.0";
+        auto draft = manifest("1.11.0");
+        draft["draft"] = true;
+        net.otherReleases = QJsonArray{regular, draft, manifest("1.9.9")};
+        GitHubUpdate update(net, "1.9.0", dir.path(), inspect);
+        update.check(true);
+        QTRY_COMPARE(update.actionLabel(), "Скачать 1.10.0");
+    }
     void inappropriateRelease_data() {
         QTest::addColumn<QString>("issue");
-        for (auto issue : {"draft","prerelease","version","missing-hash","foreign-url","no-apk"})
+        for (auto issue : {"draft","standard-tag","version","missing-hash","foreign-url","no-apk"})
             QTest::newRow(issue) << QString::fromLatin1(issue);
     }
     void inappropriateRelease() {
         QFETCH(QString,issue);
         QTemporaryDir dir; Network net;
         auto asset=net.release["assets"].toArray().first().toObject();
-        if (issue=="draft" || issue=="prerelease") net.release[issue]=true;
-        if (issue=="version") net.release["tag_name"]="v1.10.0-rc.1";
+        if (issue=="draft") net.release[issue]=true;
+        if (issue=="standard-tag") net.release["tag_name"]="v1.10.0";
+        if (issue=="version") net.release["tag_name"]="android6-v1.10.0-rc.1";
         if (issue=="missing-hash") asset.remove("digest");
-        if (issue=="foreign-url") asset["browser_download_url"]="https://example.org/UmediaPlus-TV.apk";
+        if (issue=="foreign-url") asset["browser_download_url"]="https://example.org/UmediaPlus-Android6.apk";
         if (issue=="no-apk") asset["name"]="sources.zip";
         net.release["assets"]=QJsonArray{asset};
         GitHubUpdate u(net,"1.9.9",dir.path(),inspect);

@@ -18,7 +18,7 @@
 namespace {
 constexpr qint64 metadataLimit = 1024 * 1024;
 constexpr int blockSize = 256 * 1024;
-const QString latestApi = QStringLiteral("https://api.github.com/repos/beanbo/UmediaPlus/releases/latest");
+const QString latestApi = QStringLiteral("https://api.github.com/repos/beanbo/UmediaPlus/releases?per_page=30");
 const QString assetRoot = QStringLiteral("https://github.com/beanbo/UmediaPlus/releases/download/");
 
 bool recent(qint64 timestamp, qint64 now, int seconds)
@@ -52,23 +52,30 @@ GitHubUpdate::GitHubUpdate(QNetworkAccessManager &network, QString installedVers
 
 std::optional<GitHubUpdate::Release> GitHubUpdate::parse(const QByteArray &body)
 {
-    const auto json = QJsonDocument::fromJson(body).object();
-    const QString tag = json.value("tag_name").toString();
-    static const QRegularExpression stable(QStringLiteral(R"(^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$)"));
+    const auto feed = QJsonDocument::fromJson(body).array();
+    static const QRegularExpression legacy(QStringLiteral(
+        R"(^android6-v((?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8}))$)"));
     static const QRegularExpression sha256(QStringLiteral("^sha256:([a-fA-F0-9]{64})$"));
-    if (!stable.match(tag).hasMatch() || json.value("draft").toBool(true) || json.value("prerelease").toBool(true))
-        return {};
-    const QString expected = assetRoot + tag + "/UmediaPlus-TV.apk";
-    const auto assets = json.value("assets").toArray();
-    for (const auto &item : assets) {
-        const auto asset = item.toObject();
-        if (asset.value("name") != "UmediaPlus-TV.apk" || asset.value("state") != "uploaded") continue;
-        const auto hash = sha256.match(asset.value("digest").toString());
-        const qint64 size = asset.value("size").toInteger();
-        if (!hash.hasMatch() || size <= 0 || asset.value("browser_download_url").toString() != expected) return {};
-        return Release{tag.mid(1), QUrl(expected), QByteArray::fromHex(hash.captured(1).toLatin1()), size};
+    std::optional<Release> newest;
+    for (const auto &item : feed) {
+        const auto release = item.toObject();
+        const QString tag = release.value("tag_name").toString();
+        const auto match = legacy.match(tag);
+        if (!match.hasMatch() || release.value("draft").toBool(true)) continue;
+        const QString version = match.captured(1);
+        if (newest && QVersionNumber::fromString(version) <= QVersionNumber::fromString(newest->version)) continue;
+        const QString expected = assetRoot + tag + "/UmediaPlus-Android6.apk";
+        for (const auto &file : release.value("assets").toArray()) {
+            const auto asset = file.toObject();
+            if (asset.value("name") != "UmediaPlus-Android6.apk" || asset.value("state") != "uploaded") continue;
+            const auto hash = sha256.match(asset.value("digest").toString());
+            const qint64 size = asset.value("size").toInteger();
+            if (!hash.hasMatch() || size <= 0 || asset.value("browser_download_url").toString() != expected) continue;
+            newest = Release{version, QUrl(expected), QByteArray::fromHex(hash.captured(1).toLatin1()), size};
+            break;
+        }
     }
-    return {};
+    return newest;
 }
 
 bool GitHubUpdate::acceptsRedirect(const QUrl &url)

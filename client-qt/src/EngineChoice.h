@@ -31,6 +31,10 @@ namespace EngineChoice {
 inline QString configured(QString *whyVlc = nullptr)
 {
 #ifdef Q_OS_ANDROID
+    if (Settings::exoOnly()) {
+        if (whyVlc) whyVlc->clear();
+        return QStringLiteral("exo");
+    }
     const QString env = qEnvironmentVariable("UMP_ENGINE").trimmed().toLower();
     const QString want = !env.isEmpty()
         ? env

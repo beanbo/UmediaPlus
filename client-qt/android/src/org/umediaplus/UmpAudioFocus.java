@@ -4,6 +4,7 @@ import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.os.Build;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,7 +45,7 @@ public final class UmpAudioFocus implements AudioManager.OnAudioFocusChangeListe
     // Written by the focus listener on the Android UI thread, read by acquire()/release() on FOCUS_THREAD.
     // The listener runs outside this class's monitor, so without volatile that thread could keep
     // seeing a stale held==true and never re-request focus after a permanent loss.
-    private volatile AudioFocusRequest request;
+    private AudioFocusRequest request;
     private volatile boolean held;
 
     /** Delivered on the UI thread (a refusal: on FOCUS_THREAD); the C++ side marshals it onto its own. */
@@ -103,6 +104,11 @@ public final class UmpAudioFocus implements AudioManager.OnAudioFocusChangeListe
             return false;
         if (held)
             return true;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            held = am.requestAudioFocus(this, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+                    == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+            return held;
+        }
         // USAGE_MEDIA + CONTENT_TYPE_MOVIE is what tells the platform (and the TV's own audio
         // routing) that this is a film soundtrack rather than a notification or a game.
         AudioAttributes attrs = new AudioAttributes.Builder()
@@ -127,9 +133,12 @@ public final class UmpAudioFocus implements AudioManager.OnAudioFocusChangeListe
     }
 
     private void release() {
-        if (am == null || !held || request == null)
+        if (am == null || !held)
             return;
-        am.abandonAudioFocusRequest(request);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O)
+            am.abandonAudioFocus(this);
+        else if (request != null)
+            am.abandonAudioFocusRequest(request);
         held = false;
     }
 

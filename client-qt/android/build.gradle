@@ -1,4 +1,4 @@
-// UmediaPlus: Qt 6.11's android template build.gradle (src/android/templates/build.gradle, identical
+// UmediaPlus: Android 6 variant, based on the Qt Android template (src/android/templates/build.gradle, identical
 // across the armv7 / arm64 / x86_64 kits apart from line endings) - unchanged except where marked
 // "UmediaPlus". androiddeployqt copies this file over its template because it sits in
 // QT_ANDROID_PACKAGE_SOURCE_DIR (client-qt/android); the variables it uses (qtAndroidDir,
@@ -22,10 +22,11 @@ repositories {
     mavenCentral()
 }
 
-apply plugin: qtGradlePluginType
+apply plugin: 'com.android.application'
 
 dependencies {
-    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'])
+    // The API 23 bridge applies our focus guard to QtWindow. See tools/patch-qt-android6.py.
+    implementation fileTree(dir: 'libs', include: ['*.jar', '*.aar'], exclude: ['Qt6Android.jar'])
     //noinspection GradleDependency
     implementation 'androidx.core:core:1.17.0'
 
@@ -62,8 +63,8 @@ android {
      *******************************************************/
 
     namespace = androidPackageName
-    // UmediaPlus: Media3 1.11 and NextLib declare minCompileSdk=36 in their AAR metadata. Qt 6.11
-    // passes android-36 today; should a Qt update ever pass less, compile against 36 anyway (only
+    // UmediaPlus: Media3 1.11 and NextLib declare minCompileSdk=36 in their AAR metadata. Qt's deployment tool
+    // may pass an older compile SDK; should a Qt update ever pass less, compile against 36 anyway (only
     // compileSdk - minSdk/targetSdk stay Qt's, set from CMake).
     def qtCompileSdk = androidCompileSdkVersion.toString().replaceAll('[^0-9]', '')
     compileSdkVersion((qtCompileSdk.isEmpty() || qtCompileSdk.toInteger() < 36) ? 36 : androidCompileSdkVersion)
@@ -107,7 +108,7 @@ android {
 
     packagingOptions {
         jniLibs {
-            useLegacyPackaging = legacyPackaging
+            useLegacyPackaging = true
         }
     }
 

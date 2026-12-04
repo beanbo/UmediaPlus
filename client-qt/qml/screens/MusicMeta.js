@@ -76,22 +76,6 @@ function clock(sec) {
     var ss = (s < 10 ? "0" : "") + s
     return h > 0 ? (h + ":" + (m < 10 ? "0" : "") + m + ":" + ss) : (m + ":" + ss)
 }
-// The rounded cover (a Shape whose ShapePath.fillItem is the artwork Image): where the picture lands.
-// Qt lays the fill texture out from the shape's corner at its own PIXEL size divided by the device pixel
-// ratio — not at the fill item's size. On the TV (dpr 2) a 544-720 px cover covered 272-360 units of a
-// 620-unit square: the top-left corner held the picture and the rest was its edge smeared outwards
-// (HA backlog 69cb9410); at dpr 1 the same texture overflowed the square and the cover came out zoomed.
-// This is the fillTransform that fits it like Image.PreserveAspectCrop — the whole square covered, the
-// proportions kept, centred: {s, tx, ty} for PlanarTransform.fromAffineMatrix(s, 0, 0, s, tx, ty).
-// texW/texH: the Image's implicitWidth/Height, the loaded texture in pixels (sourceSize-capped).
-function coverFit(w, h, texW, texH, dpr) {
-    var d = dpr > 0 ? dpr : 1
-    var ew = texW / d, eh = texH / d
-    if (!(ew > 0 && eh > 0 && w > 0 && h > 0)) return { s: 1, tx: 0, ty: 0 }
-    var s = Math.max(w / ew, h / eh)
-    return { s: s, tx: (w - ew * s) / 2, ty: (h - eh * s) / 2 }
-}
-
 // "47 мин", "1 ч 14 мин" — a whole album.
 function totalLabel(sec) {
     var m = Math.round((Number(sec) || 0) / 60)

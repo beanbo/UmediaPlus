@@ -2564,7 +2564,7 @@ Item {
                         visible:player.scrubbing && player.shownPreviewSecond>=0 && seekThumb.status!==Image.Error
                         width:224;height:142;y:-190;radius:8;color:"#e6101012";clip:true
                         x:Math.max(0,Math.min(barTrack.width-width,knob.x+knob.width/2-width/2))
-                        Image { id:seekThumb; anchors.fill:parent; anchors.bottomMargin:23; asynchronous:true; retainWhileLoading:true
+                        Image { id:seekThumb; anchors.fill:parent; anchors.bottomMargin:23; asynchronous:true
                             onStatusChanged: if (status===Image.Ready) player.shownPreviewSecond=player.previewSecond
                             fillMode:Image.PreserveAspectFit
                             source:player.scrubbing && player.previewSecond>=0 && player.streamInfo.previewUrl ?

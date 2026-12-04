@@ -3,6 +3,7 @@ package org.umediaplus;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.os.Build;
 import android.os.SystemClock;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -183,6 +184,7 @@ final class UmpLiveAudio {
         }
 
         private int underruns() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return 0;
             AudioTrack out = track;
             if (underrunsAtStop >= 0 || out == null) return Math.max(0, underrunsAtStop);
             try { return out.getUnderrunCount(); } catch (IllegalStateException ignored) { return 0; }
@@ -218,7 +220,8 @@ final class UmpLiveAudio {
                 if (block <= 0) throw new IllegalStateException("PCM24 playback unavailable");
                 out = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                .setUsage(Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                                        ? AudioAttributes.USAGE_ASSISTANT : AudioAttributes.USAGE_MEDIA)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                         .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
                                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)

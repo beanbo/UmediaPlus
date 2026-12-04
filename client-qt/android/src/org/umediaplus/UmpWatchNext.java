@@ -6,6 +6,8 @@ import android.content.Context;
 import android.database.Cursor;
 import android.media.tv.TvContract;
 import android.net.Uri;
+import android.os.Build;
+import androidx.annotation.RequiresApi;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -43,6 +45,7 @@ public final class UmpWatchNext {
      *         an error.
      */
     public static int publish(Context ctx, String json) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return 0;
         if (ctx == null || json == null || json.isEmpty())
             return 0;
         final ContentResolver cr = ctx.getContentResolver();
@@ -70,6 +73,7 @@ public final class UmpWatchNext {
      * unqualified query is already scoped to us — but the internal-provider-id filter below makes
      * that explicit rather than relying on it.
      */
+    @RequiresApi(26)
     private static void removeOurs(ContentResolver cr) {
         Cursor c = null;
         try {
@@ -92,6 +96,7 @@ public final class UmpWatchNext {
         }
     }
 
+    @RequiresApi(26)
     private static boolean insertOne(ContentResolver cr, JSONObject o) {
         final String id = o.optString("id", "");
         if (id.isEmpty())

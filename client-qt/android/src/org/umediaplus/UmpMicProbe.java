@@ -160,6 +160,7 @@ public final class UmpMicProbe {
     }
 
     private static void logRecorders(AudioManager am, String when) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
         try {
             List<AudioRecordingConfiguration> cfgs = am.getActiveRecordingConfigurations();
             if (cfgs == null || cfgs.isEmpty()) {
@@ -186,7 +187,8 @@ public final class UmpMicProbe {
             + " permission=" + (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
                                 == PackageManager.PERMISSION_GRANTED ? "granted" : "DENIED")
             + " micMute=" + am.isMicrophoneMute() + " mode=" + am.getMode()
-            + " unprocessed=" + am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED));
+            + " unprocessed=" + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                ? am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) : "unavailable"));
         AudioDeviceInfo[] ins = am.getDevices(AudioManager.GET_DEVICES_INPUTS);
         log("inputs: " + (ins == null ? 0 : ins.length));
         if (ins != null)

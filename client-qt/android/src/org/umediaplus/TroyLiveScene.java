@@ -149,7 +149,7 @@ final class TroyLiveScene extends FrameLayout {
         HttpURLConnection conn=(HttpURLConnection)new URL("http",asset.host,asset.port,"/troy/live/visual/"+key).openConnection(Proxy.NO_PROXY);
         conn.setConnectTimeout(2500); conn.setReadTimeout(4500); conn.setInstanceFollowRedirects(false); conn.setUseCaches(false);
         try {
-            long size=conn.getContentLengthLong();
+            long size=conn.getContentLength();
             if (conn.getResponseCode()!=200 || size<=0 || size>8*1024*1024 || !asset.mime.equals(conn.getContentType())) {
                 conn.disconnect();return missing();
             }
@@ -216,7 +216,9 @@ final class TroyLiveScene extends FrameLayout {
         if ("think".equals(op)) { js("think()");return; }
         if ("cancel".equals(op)) {
             String key=requests.remove(request);if(key!=null)resources.remove(key);
-            deferred.removeIf(cmd->request.equals(cmd.optString("request")));
+            for (java.util.Iterator<JSONObject> it = deferred.iterator(); it.hasNext();) {
+                if (request.equals(it.next().optString("request"))) it.remove();
+            }
             js("cancel("+JSONObject.quote(request)+")");return;
         }
         if (!"visual".equals(op) || !request.matches("[0-9a-f]{16}")) return;

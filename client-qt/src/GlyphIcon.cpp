@@ -10,7 +10,7 @@
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
 #include <QSet>
-#include <QtQuick/private/qquicksvgparser_p.h>   // the parser PathSvg uses: the same geometry as before
+#include <QtQuick/private/qquickpath_p.h>
 #include <algorithm>
 #include <cmath>
 
@@ -79,7 +79,10 @@ QImage GlyphRaster::image(const QString &name, const QColor &color, qreal stroke
         if (it == m_shapes.end())
             return QImage();
         if (!it->parsed) {   // once per name; ShapePath's default fill rule is odd-even, and so is QPainterPath's
-            it->valid = !it->d.isEmpty() && QQuickSvgParser::parsePathDataFast(it->d, it->path);
+            QQuickPathSvg svg;
+            svg.setPath(it->d);
+            svg.addToPath(it->path, QQuickPathData{});
+            it->valid = !it->path.isEmpty();
             it->parsed = true;
         }
         if (!it->valid)

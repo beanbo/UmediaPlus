@@ -524,6 +524,8 @@ static void umpApplyLevel(libvlc_media_player_t *mp, bool on, int &applied)
 
 void VlcVideoItem::ensurePlayer()
 {
+    if (Settings::exoOnly())
+        return;
     if (m_vlc) {
         // The instance survives an ExoPlayer turn, the media player does not (releaseVlcForExo):
         // rebuild just that when libVLC gets the next media.
@@ -1517,6 +1519,11 @@ void VlcVideoItem::setStartMs(int ms)
 
 void VlcVideoItem::playVlc()
 {
+    if (Settings::exoOnly()) {
+        setPlaying(false);
+        setStatus(QStringLiteral("error"));
+        return;
+    }
 #ifdef Q_OS_ANDROID
     // The TV video plane first, without blocking this thread (vlcPlaneWait): planeWaitTick() calls
     // playVlc() again once the Surface is there or the wait has run out.
@@ -3136,6 +3143,13 @@ void VlcVideoItem::exoFallbackToVlc(const QString &reason)
     if (!exoActive())
         return;
     exoDrainLog();   // ExoPlayer's own account of the failure goes out first
+    if (Settings::exoOnly()) {
+        exoDeactivate();
+        m_poll.stop();
+        setPlaying(false);
+        setStatus(QStringLiteral("error"));
+        return;
+    }
     // Pin the source to libVLC for the rest of the run only when the failure is about the FILE in
     // this engine (no decoder, unparseable, no picture). A network failure (ERROR_CODE_IO_*: a 403/404
     // from the CDN, an unreachable host) says nothing about the file: libVLC gets this one attempt,

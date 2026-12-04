@@ -1,5 +1,5 @@
 import QtQuick
-import QtQuick.Shapes
+import QtQuick.Effects
 import App
 import "MusicMeta.js" as MM
 
@@ -550,49 +550,29 @@ Item {
                 }
                 Glyph { anchors.centerIn: parent; name: "music"; size: 120; stroke: 1.4; color: Qt.rgba(1, 1, 1, 0.42) }
             }
-            // The artwork, twice (see MusicPlayerScreen): the rounded copy is a Shape filled with the
-            // picture; the plain one underneath, inset by a third of the radius, hides behind the rounded
-            // corners — and is the square fallback where a GPU path cannot texture-fill a Shape.
             Image {
                 id: coverImg
                 anchors.fill: parent
-                anchors.margins: Math.ceil(coverBox.r * 0.31)
                 source: page.coverHi
                 sourceSize: Qt.size(560, 560)
                 fillMode: Image.PreserveAspectCrop
                 asynchronous: true
                 smooth: true
                 mipmap: true
+                layer.enabled: status === Image.Ready && GraphicsInfo.api !== GraphicsInfo.Software
+                layer.effect: MultiEffect {
+                    autoPaddingEnabled: false
+                    maskEnabled: true
+                    maskSource: coverMask
+                }
                 onStatusChanged: if (status === Image.Error && page.coverHi !== page.cover) page.coverHiFailed = true
             }
-            Image {
-                id: coverTex
-                visible: false
-                width: coverBox.width; height: coverBox.height
-                source: coverImg.source
-                sourceSize: coverImg.sourceSize
-                fillMode: Image.Stretch
-                asynchronous: true
-                smooth: true
-                mipmap: true
-            }
-            Shape {
+            Rectangle {
+                id: coverMask
                 anchors.fill: parent
-                visible: coverTex.status === Image.Ready
-                preferredRendererType: Shape.CurveRenderer
-                ShapePath {
-                    strokeWidth: -1
-                    strokeColor: "transparent"
-                    fillColor: "transparent"
-                    fillItem: coverTex
-                    // Without it the picture filled only a corner on the TV (dpr 2) — MusicMeta.coverFit.
-                    fillTransform: {
-                        var f = MM.coverFit(coverBox.width, coverBox.height, coverTex.implicitWidth,
-                                            coverTex.implicitHeight, Screen.devicePixelRatio)
-                        return PlanarTransform.fromAffineMatrix(f.s, 0, 0, f.s, f.tx, f.ty)
-                    }
-                    PathRectangle { x: 0; y: 0; width: coverBox.width; height: coverBox.height; radius: coverBox.r }
-                }
+                radius: coverBox.r
+                layer.enabled: true
+                visible: false
             }
             Rectangle {   // a hairline edge, so a dark cover doesn't melt into a dark backdrop
                 anchors.fill: parent

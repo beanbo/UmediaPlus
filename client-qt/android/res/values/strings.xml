@@ -5,5 +5,5 @@
     not an app. Keep the label here so both <application> and <activity> share one source.
 -->
 <resources>
-    <string name="app_name">Umedia+</string>
+    <string name="app_name">Umedia+ Android 6</string>
 </resources>

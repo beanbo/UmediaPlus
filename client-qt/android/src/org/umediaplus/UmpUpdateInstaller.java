@@ -9,8 +9,10 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.net.Uri;
+import android.os.Build;
 
 import androidx.core.content.FileProvider;
+import androidx.core.content.pm.PackageInfoCompat;
 
 import java.io.File;
 import java.io.IOException;
@@ -35,14 +37,16 @@ public final class UmpUpdateInstaller {
     public static String inspect(Context context, String path, String expectedVersion) {
         try {
             PackageManager pm = context.getPackageManager();
-            PackageInfo installed = pm.getPackageInfo(context.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
-            PackageInfo next = pm.getPackageArchiveInfo(apk(context, path).getPath(), PackageManager.GET_SIGNING_CERTIFICATES);
+            int signatureFlag = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+            PackageInfo installed = pm.getPackageInfo(context.getPackageName(), signatureFlag);
+            PackageInfo next = pm.getPackageArchiveInfo(apk(context, path).getPath(), signatureFlag);
             if (next == null || !installed.packageName.equals(next.packageName))
                 return "В скачанном файле другое приложение или повреждённый APK.";
-            if (!expectedVersion.equals(next.versionName) || next.getLongVersionCode() <= installed.getLongVersionCode())
+            if (!expectedVersion.equals(next.versionName) || PackageInfoCompat.getLongVersionCode(next) <= PackageInfoCompat.getLongVersionCode(installed))
                 return "Версия в APK не соответствует новому релизу.";
-            Signature[] original = installed.signingInfo == null ? null : installed.signingInfo.getApkContentsSigners();
-            Signature[] candidate = next.signingInfo == null ? null : next.signingInfo.getApkContentsSigners();
+            Signature[] original = signers(installed);
+            Signature[] candidate = signers(next);
             if (original == null || candidate == null || original.length == 0 ||
                     !new HashSet<>(Arrays.asList(original)).equals(new HashSet<>(Arrays.asList(candidate))))
                 return "Подпись APK отличается от установленного Umedia+.";
@@ -52,6 +56,11 @@ public final class UmpUpdateInstaller {
         }
     }
 
+    private static Signature[] signers(PackageInfo info) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return info.signatures;
+        return info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
+    }
+
     /** Called on Android's main thread only for an update the viewer requested. */
     public static String open(Context context, String path, String origin) {
         if (!(context instanceof Activity) || !UmpActivity.resumed())
@@ -59,7 +68,8 @@ public final class UmpUpdateInstaller {
         try {
             File file = apk(context, path);
             // Android's installer owns the per-source permission screen and final confirmation.
-            boolean approvedSource = context.getPackageManager().canRequestPackageInstalls();
+            boolean approvedSource = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+                    || context.getPackageManager().canRequestPackageInstalls();
             Uri uri = FileProvider.getUriForFile(context, context.getPackageName() + ".updates", file);
             Intent install = new Intent(Intent.ACTION_VIEW);
             install.setDataAndType(uri, "application/vnd.android.package-archive");

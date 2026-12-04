@@ -2,6 +2,7 @@
 #include <QDateTime>
 #include <QObject>
 #include <QSettings>
+#include <QOperatingSystemVersion>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 #include "config.h"   // UMP_DEFAULT_SERVER_IP / UMP_DEFAULT_USE_GATEWAY
@@ -67,6 +68,7 @@ class Settings : public QObject
     // libVLC otherwise and as the automatic fallback when ExoPlayer cannot open a file; "exo" / "vlc"
     // pin one. Env UMP_ENGINE (also via ump_launch.env) overrides it. The effective choice is
     // EngineChoice.h (player and gateway request alike); the desktop always plays through libVLC.
+    Q_PROPERTY(bool exoOnly READ exoOnly CONSTANT)
     Q_PROPERTY(QString playerEngine  READ playerEngine  WRITE setPlayerEngine  NOTIFY changed)
 public:
     explicit Settings(QObject *parent = nullptr) : QObject(parent) {}
@@ -75,6 +77,15 @@ public:
     // platformVideoPlane context property) and VlcVideoItem (prewarm, every play()) without a
     // Settings instance — each of those used to spell its own `false` default, and four copies of a
     // default is how one of them ends up disagreeing with the others.
+    static bool exoOnly()
+    {
+#ifdef Q_OS_ANDROID
+        return QOperatingSystemVersion::current() < QOperatingSystemVersion::AndroidNougat;
+#else
+        return false;
+#endif
+    }
+
     static bool hwDecodeDefault()
     {
 #ifdef Q_OS_ANDROID
@@ -83,7 +94,7 @@ public:
         return false;
 #endif
     }
-    static bool hwDecodeEnabled() { return QSettings().value("hwDecode", hwDecodeDefault()).toBool(); }
+    static bool hwDecodeEnabled() { return exoOnly() || QSettings().value("hwDecode", hwDecodeDefault()).toBool(); }
 
     bool largeText() const { return m_s.value("largeText", false).toBool(); }
     bool reduceMotion() const { return m_s.value("reduceMotion", false).toBool(); }
@@ -108,12 +119,12 @@ public:
     // history was filed under it — ProgressStore::renameDefaultProfile moves it once.
     QString profileName()   const { return m_s.value("profileName", "Зритель").toString(); }
     bool    hideWatched()   const { return m_s.value("hideWatched", false).toBool(); }
-    bool    hwDecode()      const { return m_s.value("hwDecode", hwDecodeDefault()).toBool(); }
+    bool    hwDecode()      const { return exoOnly() || m_s.value("hwDecode", hwDecodeDefault()).toBool(); }
     bool    debugHud()      const { return m_s.value("debugHud", false).toBool(); }
     bool    audioPassthrough() const { return m_s.value("audioPassthrough", false).toBool(); }
     bool    audioLevel()    const { return m_s.value("audioLevel", true).toBool(); }
     QString directMode()    const { return m_s.value("directMode", "auto").toString(); }
-    QString playerEngine()  const { return m_s.value("playerEngine", "auto").toString(); }
+    QString playerEngine()  const { return exoOnly() ? QStringLiteral("exo") : m_s.value("playerEngine", "auto").toString(); }
 
     void setDefaultSource(const QString &v) { put("defaultSource", v, defaultSource()); }
     void setDefaultDub(const QString &v)    { put("defaultDub", v, defaultDub()); }
@@ -127,14 +138,14 @@ public:
     void setVideoEnhance(bool v)            { put("videoEnhance", v, videoEnhance()); }
     void setProfileName(const QString &v)   { put("profileName", v.trimmed().isEmpty() ? profileName() : v.trimmed(), profileName()); }
     void setHideWatched(bool v)             { put("hideWatched", v, hideWatched()); }
-    void setHwDecode(bool v)                { put("hwDecode", v, hwDecode()); }
+    void setHwDecode(bool v)                { if (!exoOnly()) put("hwDecode", v, hwDecode()); }
     void setDebugHud(bool v)                { put("debugHud", v, debugHud()); }
     void setAudioPassthrough(bool v)        { put("audioPassthrough", v, audioPassthrough()); }
     void setAudioLevel(bool v)              { put("audioLevel", v, audioLevel()); }
     void setDirectMode(const QString &v)    { const QString n = (v == "on" || v == "off") ? v : QStringLiteral("auto");
                                               put("directMode", n, directMode()); }
     void setPlayerEngine(const QString &v)  { const QString n = (v == "exo" || v == "vlc") ? v : QStringLiteral("auto");
-                                              put("playerEngine", n, playerEngine()); }
+                                              if (!exoOnly()) put("playerEngine", n, playerEngine()); }
 
     // #17 per-show A/V default: remember the audio track (by human label) the user picked for a show, so
     // the NEXT episode of that show auto-selects the same dub. Keyed by the show/title id, profile-scoped.

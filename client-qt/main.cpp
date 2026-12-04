@@ -26,6 +26,8 @@
 #include <QQuickWindow>
 #include <QQuickGraphicsConfiguration>
 #include <QSslSocket>
+#include <QOperatingSystemVersion>
+#include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QSaveFile>
 #include <QFileInfo>
@@ -361,6 +363,16 @@ int main(int argc, char *argv[])
 #endif
 
     QGuiApplication app(argc, argv);
+
+#ifdef Q_OS_ANDROID
+    // Android 6's trust store predates the root used by Umedia's Let's Encrypt chain.
+    if (QOperatingSystemVersion::current() < QOperatingSystemVersion::AndroidNougat_MR1) {
+        auto tls = QSslConfiguration::defaultConfiguration();
+        tls.addCaCertificates(QSslCertificate::fromPath(QStringLiteral(":/assets/isrg-root-x1.pem")));
+        QSslConfiguration::setDefaultConfiguration(tls);
+    }
+#endif
+
     app.setApplicationName("UmediaPlus");
     app.setOrganizationName("UmediaPlus");
     // UMP_SETTINGS_DIR: a verification run keeps its QSettings in an INI file there instead of the

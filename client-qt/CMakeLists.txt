@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Quick Gui Qml Network)
+find_package(Qt6 6.7.3 EXACT REQUIRED COMPONENTS Quick Gui Qml Network)
 qt_standard_project_setup(REQUIRES 6.5)
 
 # libVLC version select. Default = vendored 3.0.21 (current working CPU player). UMP_VLC4=ON builds
@@ -224,6 +224,7 @@ qt_add_resources(umediaplus_client "assets"
         assets/air-fryer-ready.png
         assets/catalog.json
         assets/appicon.png
+        assets/isrg-root-x1.pem
         assets/standby.mp4
 )
 # NB: the running-app/taskbar/Alt-Tab icon is set via QGuiApplication::setWindowIcon(appicon.png).
@@ -241,7 +242,6 @@ target_include_directories(umediaplus_client PRIVATE
 target_link_libraries(umediaplus_client PRIVATE
     Qt6::Quick Qt6::Gui Qt6::Qml Qt6::Network)
 # GlyphIcon parses Theme.glyphs with Qt Quick's own SVG path parser (the one PathSvg used): a private header.
-find_package(Qt6 REQUIRED COMPONENTS QuickPrivate)
 target_link_libraries(umediaplus_client PRIVATE Qt6::QuickPrivate)
 
 # libVLC link target differs by platform. Windows links the vendored import lib (+ copies the DLLs
@@ -251,7 +251,7 @@ target_link_libraries(umediaplus_client PRIVATE Qt6::QuickPrivate)
 if(ANDROID)
     # The I420 fast path (src/YuvVideoNode.h) uploads raw R8 planes via the QRhi API (rhi/qrhi.h needs
     # GuiPrivate include dirs) and ships qsb-compiled YUV→RGB shaders (shaders/yuv.{vert,frag}).
-    find_package(Qt6 REQUIRED COMPONENTS ShaderTools GuiPrivate QuickPrivate)
+    find_package(Qt6 REQUIRED COMPONENTS ShaderTools)
     target_link_libraries(umediaplus_client PRIVATE Qt6::GuiPrivate Qt6::QuickPrivate)
     # Media3/ExoPlayer engine, C++ side (JNI wrapper around org.umediaplus.UmpExoPlayer). Android
     # only: the desktop compiles nothing of it and keeps playing through libVLC. The Java side and
@@ -306,8 +306,8 @@ if(ANDROID)
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/../Design/troy-live.html"
                    "${CMAKE_CURRENT_BINARY_DIR}/troy-assets/troy-live.html" COPYONLY)
     # Qt 6.11 requires minSdk >= 28; the emulator image is android-36.
-    set_property(TARGET umediaplus_client PROPERTY QT_ANDROID_PACKAGE_NAME "org.umediaplus.tv")
-    set_property(TARGET umediaplus_client PROPERTY QT_ANDROID_MIN_SDK_VERSION 28)
+    set_property(TARGET umediaplus_client PROPERTY QT_ANDROID_PACKAGE_NAME "org.umediaplus.tv.android6")
+    set_property(TARGET umediaplus_client PROPERTY QT_ANDROID_MIN_SDK_VERSION 23)
     set_property(TARGET umediaplus_client PROPERTY QT_ANDROID_TARGET_SDK_VERSION 34)
     # Without these two androiddeployqt substitutes its default "1" into the manifest placeholders,
     # so every build ever produced claimed to be version 1 and Android had no way to tell them apart.

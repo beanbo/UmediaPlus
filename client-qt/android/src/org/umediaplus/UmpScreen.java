@@ -3,6 +3,8 @@ package org.umediaplus;
 import android.app.Activity;
 import android.graphics.Bitmap;
 import android.os.Handler;
+import android.os.Build;
+import androidx.annotation.RequiresApi;
 import android.os.HandlerThread;
 import android.view.PixelCopy;
 import android.view.SurfaceView;
@@ -120,6 +122,7 @@ public final class UmpScreen {
     }
 
     /** Copies `v` at most 1280 wide; the result lands in `shot` on the UmpScreen thread. */
+    @RequiresApi(24)
     private static void copy(SurfaceView v, final Handler h, final Shot shot, final boolean isUi) {
         try {
             if (v == null || v.getHolder() == null || v.getHolder().getSurface() == null
@@ -162,6 +165,11 @@ public final class UmpScreen {
      * on the UmpScreen thread.
      */
     public static void captureScreen(final Activity a, final boolean withVideo) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            String unavailable = "PixelCopy unavailable on Android 6";
+            nativeShot(null, 0, 0, unavailable, null, 0, 0, withVideo ? unavailable : "");
+            return;
+        }
         final Shot shot = new Shot();
         shot.pending = withVideo ? 2 : 1;
         final Handler h;
@@ -198,6 +206,10 @@ public final class UmpScreen {
      * not in it. Answers via nativeFrame.
      */
     public static void captureWindow(final Activity a, final String path) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            nativeFrame("", "Window capture requires Android 8");
+            return;
+        }
         try {
             if (a == null || a.getWindow() == null) { nativeFrame("", "no window"); return; }
             final android.view.View d = a.getWindow().getDecorView();

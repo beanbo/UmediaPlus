@@ -87,7 +87,7 @@ public final class UmpApps {
             long ver = 0;
             try {
                 PackageInfo pi = pm.getPackageInfo(ai.packageName, 0);
-                ver = pi.getLongVersionCode();
+                ver = android.os.Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
             } catch (Throwable ignored) {
             }
             Drawable d = ai.loadBanner(pm);
@@ -153,7 +153,7 @@ public final class UmpApps {
         if (p == null || p.equals("-")) return "open";
         try {
             PermissionInfo pi = pm.getPermissionInfo(p, 0);
-            int base = pi.getProtection();
+            int base = pi.protectionLevel & PermissionInfo.PROTECTION_MASK_BASE;
             return base == PermissionInfo.PROTECTION_NORMAL ? "normal"
                  : base == PermissionInfo.PROTECTION_DANGEROUS ? "dangerous"
                  : base == PermissionInfo.PROTECTION_SIGNATURE ? "signature" : "level" + pi.protectionLevel;

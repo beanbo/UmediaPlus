@@ -4,7 +4,8 @@
 
 | Компонент выпуска | Версия и исходники |
 |---|---|
-| Qt Core, Gui, Network, Qml, Quick и Controls | 6.11.0, [архив Qt с исходниками модулей](https://download.qt.io/archive/qt/6.11/6.11.0/submodules/) |
+| Qt Core, Gui, Network, Qml, Quick и Controls | 6.7.3, [архив Qt с исходниками модулей](https://download.qt.io/archive/qt/6.7/6.7.3/submodules/) |
+| Java-мост Qt Android | Исходный QtWindow из тега Qt 6.7.3, с проверкой API перед системным вызовом. [Исходник QtWindow](https://github.com/qt/qtbase/blob/v6.7.3/src/android/jar/src/org/qtproject/qt/android/QtWindow.java) · [Сценарий сборки моста](../tools/patch-qt-android6.py) |
 | libVLC для Android | org.videolan.android:libvlc-all:3.6.0, [релиз VLC Android с рецептами сборки](https://code.videolan.org/videolan/vlc-android/-/tree/3.6.0), [артефакты Maven](https://repo.maven.apache.org/maven2/org/videolan/android/libvlc-all/3.6.0/) |
 | VLC public SDK headers | VLC 3.0.21, [исходники и лицензии VideoLAN](https://download.videolan.org/pub/videolan/vlc/3.0.21/) |
 | AndroidX Media3 и AndroidX Core | Media3 1.11.1 и Core 1.17.0, [Media3](https://github.com/androidx/media/tree/1.11.1), [AndroidX](https://android.googlesource.com/platform/frameworks/support/) |
