@@ -48,8 +48,7 @@ Item {
         { key: "engine", group: "side", cells: isAndroid ? 1 : 0 },
         { key: "voice", group: "side", cells: isAndroid ? 1 : 0 },
         { key: "voices", group: "side", cells: 0 },
-        { key: "restart", group: "side", cells: 1 },
-        { key: "keys", group: "side", cells: isAndroid ? 1 : 0 }
+        { key: "restart", group: "side", cells: 1 }
     ]
     function focusSetting(key, col) {
         var index = navRows.findIndex(function (row) { return row.key === key })
@@ -88,18 +87,9 @@ Item {
         else if (key === "largeText") Settings.largeText = !Settings.largeText
         else if (key === "reduceMotion") Settings.reduceMotion = !Settings.reduceMotion
         else if (key === "albumRadio") Settings.albumRadio = !Settings.albumRadio
-        else if (key === "keys") { if (st.isAndroid) TvHome.openKeysSettings() }   // «Кнопки пульта»: the TV's accessibility settings
     }
-    // The remote's keys service (UmpGuard / UmpKeys): asked when the screen shows and when the app comes back from the
-    // TV's settings, where it is turned on.
-    property bool keysOn: false
-    function refreshKeys() { if (st.isAndroid) st.keysOn = TvHome.keysServiceOn() }
-    onVisibleChanged: { if (visible) { refreshKeys(); Updater.refreshBuilds() } else Haiku.stopMicCheck() }
-    Component.onCompleted: { refreshKeys(); if (visible) Updater.refreshBuilds() }
-    Connections {
-        target: Qt.application
-        function onStateChanged() { if (Qt.application.state === Qt.ApplicationActive && st.visible) st.refreshKeys() }
-    }
+    onVisibleChanged: { if (visible) Updater.refreshBuilds(); else Haiku.stopMicCheck() }
+    Component.onCompleted: if (visible) Updater.refreshBuilds()
     // Авто → ExoPlayer → VLC → Авто. Takes effect from the next video: the engine is picked per play().
     function cycleEngine() {
         Settings.playerEngine = Settings.playerEngine === "auto" ? "exo"
@@ -261,8 +251,7 @@ Item {
                     border.width: st.isFoc("update") ? 2 : 1
                     Text {
                         id: upT; anchors.centerIn: parent
-                        text: Updater.busy || Updater.status !== "" ? Updater.status
-                            : Updater.updateAvailable ? "Обновить приложение" : "Проверить обновление"
+                        text: Updater.status || "Открыть страницу релизов"
                         color: st.isFoc("update") ? Theme.accent : Theme.text1
                         font.family: Theme.font; font.weight: 700; font.pixelSize: 16
                     }
@@ -276,10 +265,8 @@ Item {
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 300; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
-                    text: !Updater.available ? "Обновление по воздуху есть только на Android TV"
-                        : Updater.updateAvailable ? ("Версия " + Updater.offeredVersion + " на шлюзе · сейчас " + Updater.currentVersion)
-                        : ("Установлена версия " + Updater.currentVersion)
-                    color: Updater.updateAvailable ? "#ffd9a0" : Theme.text3
+                    text: "Обновления Umedia+ доступны на GitHub"
+                    color: Theme.text3
                     font.family: Theme.font; font.weight: 500; font.pixelSize: 13
                 }
 
@@ -377,39 +364,6 @@ Item {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 300; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
                     text: "Если всё стало тормозить · закроется и откроется заново"
-                    color: Theme.text3
-                    font.family: Theme.font; font.weight: 500; font.pixelSize: 13
-                }
-                // Row 23 — «Кнопки пульта» (06.11.2026): «Домой» opens this app's Home, the voice key is Трой's
-                // push-to-talk. Both need the keys service (UmpGuard) turned on once in the TV's accessibility
-                // settings; OK opens them. APPENDED after 22 for the same reason as 18 itself.
-                Item { width: 1; height: 18 }
-                Rectangle {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    height: 50; width: keysT.implicitWidth + 48; radius: 12
-                    opacity: st.isAndroid ? 1.0 : 0.4
-                    color: st.isFoc("keys") ? Theme.alpha(Theme.accent, 0.16) : Qt.rgba(1, 1, 1, 0.08)
-                    border.color: st.isFoc("keys") ? Theme.accent : Qt.rgba(1, 1, 1, 0.12)
-                    border.width: st.isFoc("keys") ? 2 : 1
-                    Text {
-                        id: keysT; anchors.centerIn: parent
-                        text: "Кнопки пульта: " + (st.keysOn ? "включены" : "выключены")
-                        color: st.isFoc("keys") ? Theme.accent : Theme.text1
-                        font.family: Theme.font; font.weight: 700; font.pixelSize: 16
-                    }
-                    MouseArea {
-                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onEntered: st.focusSetting("keys", 0)
-                        onClicked: { st.focusSetting("keys", 0); st.activate("keys", 0) }
-                    }
-                }
-                Item { width: 1; height: 6 }
-                Text {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    width: 300; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
-                    text: !st.isAndroid ? "Только на Android TV"
-                        : st.keysOn ? "«Домой» — главная Umedia+ (подержать — экран ТВ) · кнопка голоса: держите и говорите"
-                        : "OK → «Umedia+: кнопки пульта» → Вкл. Тогда «Домой» откроет главную Umedia+"
                     color: Theme.text3
                     font.family: Theme.font; font.weight: 500; font.pixelSize: 13
                 }

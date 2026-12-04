@@ -23,8 +23,7 @@ import org.qtproject.qt.android.bindings.QtActivity;
  * Subclassing QtActivity is the supported way to do this; the manifest names this class, and the
  * android.app.lib_name meta-data the Qt loader needs stays exactly as it was.
  *
- * It also says whether it is in front (resumed()): kids mode's guard (UmpGuard) brings it back when it is not;
- * and restart() starts the app over for Settings' «Перезапустить».
+ * resumed() tracks whether the activity is in front for remote input.
  */
 public class UmpActivity extends QtActivity {
 
@@ -73,7 +72,7 @@ public class UmpActivity extends QtActivity {
     protected void onResume() {
         super.onResume();
         sResumed = true;
-        UmpKeys.onActivityResumed();   // «Домой» pressed in another app: Home now
+        UmpKeys.onActivityResumed();   // deliver a pending launcher Home intent
     }
 
     @Override
@@ -91,10 +90,10 @@ public class UmpActivity extends QtActivity {
     }
 
     // The remote's voice key (push-to-talk for Трой) and the unknown-key telemetry, for keys the system lets
-    // through to the app (UmpKeys; with the accessibility service on, UmpGuard sees them first).
+    // through to the foreground activity.
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (UmpKeys.onKey(event, false)) return true;
+        if (UmpKeys.onKey(event)) return true;
         if (TroyLiveScene.remoteKey(this, event)) return true;
         return super.dispatchKeyEvent(event);
     }

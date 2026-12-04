@@ -58,11 +58,10 @@ Java_org_umediaplus_UmpKeys_nativeHome(JNIEnv *, jclass)
 // A remote key that is not a plain D-pad / OK / Back / volume one: its codes into the telemetry, so a button the app
 // does not know (the voice key of this remote) can be told apart without adb.
 extern "C" JNIEXPORT void JNICALL
-Java_org_umediaplus_UmpKeys_nativeSeen(JNIEnv *, jclass, jint keyCode, jint scanCode, jint source, jboolean byGuard)
+Java_org_umediaplus_UmpKeys_nativeSeen(JNIEnv *, jclass, jint keyCode, jint scanCode, jint source)
 {
-    UmpDebug::note(QStringLiteral("KEYS seen keycode %1 scancode %2 source 0x%3 (%4)")
-                       .arg(int(keyCode)).arg(int(scanCode)).arg(uint(source), 0, 16)
-                       .arg(byGuard ? QStringLiteral("the keys service") : QStringLiteral("the app")));
+    UmpDebug::note(QStringLiteral("KEYS seen keycode %1 scancode %2 source 0x%3")
+                       .arg(int(keyCode)).arg(int(scanCode)).arg(uint(source), 0, 16));
 }
 #endif   // Q_OS_ANDROID
 
@@ -215,30 +214,6 @@ void TvHome::deliverPendingLink()
     QJniObject::callStaticMethod<void>("org/umediaplus/UmpDeepLink", "pending",
                                        "(Landroid/app/Activity;)V", activity.object());
     QJniEnvironment().checkAndClearExceptions();
-#endif
-}
-
-bool TvHome::keysServiceOn() const
-{
-#if defined(Q_OS_ANDROID)
-    const bool on = QJniObject::callStaticMethod<jboolean>("org/umediaplus/UmpGuard", "enabled", "(Landroid/content/Context;)Z",
-                                                           QNativeInterface::QAndroidApplication::context());
-    QJniEnvironment().checkAndClearExceptions();
-    return on;
-#else
-    return false;
-#endif
-}
-
-bool TvHome::openKeysSettings()
-{
-#if defined(Q_OS_ANDROID)
-    const bool ok = QJniObject::callStaticMethod<jboolean>("org/umediaplus/UmpGuard", "openSettings", "(Landroid/content/Context;)Z",
-                                                           QNativeInterface::QAndroidApplication::context());
-    QJniEnvironment().checkAndClearExceptions();
-    return ok;
-#else
-    return false;
 #endif
 }
 

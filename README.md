@@ -2,7 +2,7 @@
 
 Медиаплеер для Android TV и приставок абонентов Unet. Телевизор получает каталог, обложки и видео непосредственно из Umedia. Для первого просмотра нужны подключение Unet с доступом к Umedia и Android 9 или новее.
 
-**[Скачать APK для телевизора](https://github.com/beanbo/UmediaPlus/releases/download/v1.45.1/UmediaPlus-TV-1.45.1.apk)** · [Первый запуск с флешки](docs/install-tv.md)
+**[Скачать APK для телевизора](https://github.com/beanbo/UmediaPlus/releases/latest/download/UmediaPlus-TV.apk)** · [Первый запуск с флешки](docs/install-tv.md)
 
 | Что хочется сделать | Что понадобится |
 |---|---|

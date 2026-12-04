@@ -7,7 +7,7 @@ import App
 // gateway's kids profile (KidsMode.saveSettings → POST /api/profiles with the PIN): the age, the PIN, the day's
 // minutes, bedtime, the row of episodes and its break. The rest leads on: «Что можно детям» (the list, its own screen,
 // the PIN not asked again), the YouTube channels and the song playlists (take one away here; they are added on the
-// channel's or playlist's page), the voices that may leave the mode, the remote's «Домой» (the TV's settings).
+// channel's or playlist's page), the voices that may leave the mode.
 // «Сам включается»: the days and hours kids mode turns itself on on the TV (KidsMode, the profile's limits).
 // «Что смотрели»: the report over the screen (KidsReport) — the week by days, and what was watched how long.
 // «Просьбы»: what the child asked Трой for (the gateway's server/KidsAsk.h) — ←→ picks «Разрешить» / «Не сегодня» /
@@ -40,7 +40,6 @@ FocusScope {
         KidsMode.loadSettings()
         KidsMode.loadList()
         KidsMode.loadMedia(false)
-        KidsMode.refreshGuard()
         report.preload()
     }
     // Back from «Что можно детям»: its decisions changed the counts.
@@ -221,7 +220,6 @@ FocusScope {
             for (var i = 0; i < v.length; i++) names.push(v[i].name)
             return names.length > 0 ? names.join(", ") : "никто — только PIN"
         }
-        if (k === "guard") return KidsMode.guardState === "on" ? "закрыта" : "не закрыта"
         return ""
     }
     // Under the label: what the value means.
@@ -247,8 +245,6 @@ FocusScope {
         if (k === "songs") return KidsMode.songs.length > 0 ? "OK — список, убрать плейлист"
                                                             : "добавляются на странице плейлиста или альбома кнопкой «Детям»"
         if (k === "voices") return "кто может сказать «Трой, выключи детский режим» · OK — выбрать"
-        if (k === "guard") return KidsMode.guardState === "on" ? "в детском режиме «Домой» возвращает в Umedia+"
-                                                               : "OK → Спец. возможности → Umedia+: кнопки пульта"
         if (k === "list") return "разрешить или скрыть мультики и фильмы"
         return ""
     }
@@ -276,7 +272,6 @@ FocusScope {
             { k: "pin", sec: "Выход из детского режима", n: "PIN для выхода", kind: "act" },
             { k: "voices", n: "Голоса взрослых", kind: "open" }
         ]
-        if (KidsMode.guardState !== "") r.push({ k: "guard", n: "Кнопка «Домой»", kind: "open" })
         return r
     }
     property int ri: 0
@@ -296,7 +291,6 @@ FocusScope {
         else if (k === "pin") pinPad.open("newpin", { pin: page.pin })
         else if (k === "youtube" || k === "songs") { page.overlay = k; page.oi = 0; page.confirmIdx = -1 }
         else if (k === "voices") { page.known = Haiku.knownVoices(); page.overlay = k; page.oi = 0 }
-        else if (k === "guard") KidsMode.openGuardSettings()
         else if (k === "report") report.open()
         else if (k === "asks") { page.overlay = k; page.oi = 0; page.askPick = 0 }
     }
@@ -560,7 +554,6 @@ FocusScope {
                                 text: page.s.weekdayMin === undefined && rowItem.modelData.kind !== "open" ? "…" : page.value(rowItem.modelData.k)
                                 color: rowItem.off ? Theme.text3
                                      : rowItem.modelData.k === "asks" && page.openAsks() > 0 ? "#ffd23f"
-                                     : rowItem.modelData.k === "guard" && KidsMode.guardState !== "on" ? "#ffd23f"
                                      : rowItem.foc ? Theme.text1 : Theme.text2
                                 font.family: Theme.font; font.pixelSize: 21; font.weight: rowItem.foc ? 700 : 600
                             }

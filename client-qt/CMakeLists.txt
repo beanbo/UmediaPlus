@@ -35,13 +35,9 @@ if(UMP_DEBUG_TOOLS)
 else()
     set(UMP_DEBUG_TOOLS_INT 0)
 endif()
-# Package version, single source of truth. It reaches THREE places that must agree: the APK's
-# android:versionCode (below), the compiled-in UMP_VERSION_CODE the running app reports, and the OTA
-# manifest tools/build-tv-apk.ps1 publishes next to the package. Before this, versionCode was frozen
-# at 1 and the updater only checked "is the download bigger than 1 MB", so the TV would happily
-# re-install the build it was already running — or an older one.
-set(UMP_VERSION_CODE "129" CACHE STRING "Android versionCode; bump on every published build")
-set(UMP_VERSION_NAME "1.45.1" CACHE STRING "Human-readable version shown in Android settings")
+# Use the same release version in the manifest and in the native library on every ABI.
+set(UMP_VERSION_CODE "130")
+set(UMP_VERSION_NAME "1.45.2")
 configure_file(config.h.in config.h @ONLY)
 
 qt_add_executable(umediaplus_client

@@ -12,7 +12,7 @@
 .\tools\build-android.ps1 -Qt 'C:\Qt\6.11.0' -Sdk "$env:LOCALAPPDATA\Android\Sdk" -Jdk 'C:\Tools\jdk-17'
 ```
 
-Скрипт загрузит указанные версии libVLC и OpenSSL, проверит SHA‑256 и соберёт один универсальный release APK. Gradle загрузит Media3 и NextLib из репозиториев Android и Maven Central. Для установки собственной сборки выровняйте её утилитой `zipalign` и подпишите своим ключом через `apksigner`. Для последующих обновлений этой установки используйте тот же ключ. [Подпись APK](https://developer.android.com/tools/apksigner)
+Скрипт загрузит указанные версии libVLC и OpenSSL, проверит SHA‑256 и соберёт один универсальный release APK. Gradle загрузит Media3 и NextLib из репозиториев Android и Maven Central. Сборка каждой версии получает свою папку. После упаковки скрипт проверяет разрешения в итоговом манифесте APK, включая добавленные зависимостями. Для установки собственной сборки выровняйте её утилитой `zipalign` и подпишите своим ключом через `apksigner`. Для последующих обновлений этой установки используйте тот же ключ. [Подпись APK](https://developer.android.com/tools/apksigner)
 
 ## Шлюз и окно Windows
 

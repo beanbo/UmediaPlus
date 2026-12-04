@@ -17,16 +17,13 @@
     android:installLocation="auto"
     android:versionCode="-- %%INSERT_VERSION_CODE%% --"
     android:versionName="-- %%INSERT_VERSION_NAME%% --">
-    <!-- %%INSERT_PERMISSIONS -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Media3/ExoPlayer (UmpExoPlayer) loads through Java's HttpURLConnection, which - unlike Qt's
          own sockets and libVLC's - enforces the platform's network security policy: from targetSdk 28
          on, plain http:// is refused ("Cleartext HTTP traffic to cdn7.umedia.click not permitted").
          Every umedia CDN URL and every gateway URL (/conv copies, /dl) is plain http, hence
-         android:usesCleartextTraffic="true" on <application> below. (INTERNET and
-         ACCESS_NETWORK_STATE, which ExoPlayer's bandwidth meter needs, are already inserted by
-         androiddeployqt for Qt Network at the permissions placeholder above - not repeated here.) -->
-    <!-- Debug OTA updater: lets the app hand a downloaded APK to the system installer. -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+         android:usesCleartextTraffic="true" on <application> below. -->
     <!-- Writing our own tiles into the TV launcher's "continue watching" row. Granted at install
          time on Android TV; on a device without the TV provider the writes simply fail and the app
          carries on (see UmpWatchNext). -->
@@ -38,10 +35,7 @@
     <!-- Package visibility (Android 11+): without this the speech recognizer is invisible to
          queryIntentActivities and voice search reports itself unavailable on a device where it
          works perfectly well. -->
-    <!-- The launcher (UmpApps.java): «Приложения» lists every launchable app on the TV, and the system
-         probe reads what the Yandex system packages export. Android 11 hides other packages from
-         queries without this. A sideloaded personal launcher; not a store build. -->
-    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- Discover launchable apps and speech services through their public intents. -->
     <queries>
         <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
         <intent>
@@ -75,7 +69,6 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:banner="@drawable/banner"
-        android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true"
         android:enableOnBackInvokedCallback="false"
         android:allowBackup="true"
@@ -120,22 +113,6 @@
                 android:name="android.app.arguments"
                 android:value="-- %%INSERT_APP_ARGUMENTS%% --" />
         </activity>
-
-        <!-- Kids mode's door (UmpGuard, docs/27-kids-mode.md stage 6): while kids mode is on, the remote's
-             «Домой» brings the child back to the app. An accessibility service a grown-up turns on once in the TV's
-             settings; bound only by the system (BIND_ACCESSIBILITY_SERVICE), it does nothing outside kids mode. -->
-        <service
-            android:name="org.umediaplus.UmpGuard"
-            android:label="@string/guard_label"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/ump_guard" />
-        </service>
 
         <provider
             android:name="androidx.core.content.FileProvider"

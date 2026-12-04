@@ -87,9 +87,6 @@ class KidsMode : public QObject
     Q_PROPERTY(QVariantList channels READ channels NOTIFY mediaChanged)
     Q_PROPERTY(QVariantList songs READ songs NOTIFY mediaChanged)
     Q_PROPERTY(bool mediaLoading READ mediaLoading NOTIFY mediaChanged)
-    // The remote's «Домой» in kids mode (stage 6, android/…/UmpGuard.java): "on" — the TV's accessibility service is
-    // turned on and brings the child back; "off" — it is not (a grown-up turns it on once); "" — not Android.
-    Q_PROPERTY(QString guardState READ guardState NOTIFY guardChanged)
     // Someone uses this TV right now (Main.qml): the remote within the launcher's idle minutes, or something playing.
     // The schedule's window opening then leaves the TV as it is.
     Q_PROPERTY(bool inUse READ inUse WRITE setInUse NOTIFY inUseChanged)
@@ -161,12 +158,6 @@ public:
     // A grown-up's decision about one title: "allow" | "deny" | "clear" (back to the rule), with the PIN →
     // decided(id, ok, verdict, reason, waitSec).
     Q_INVOKABLE void decide(const QString &id, const QString &decision, const QString &pin);
-
-    QString guardState() const { return m_guard; }
-    // Ask Android again (the grown-up may have just come back from the settings).
-    Q_INVOKABLE void refreshGuard();
-    // The TV's accessibility settings, where the guard is turned on. False: there is no such screen here.
-    Q_INVOKABLE bool openGuardSettings();
 
     QString timeState() const { return active() ? m_timeState : QString(); }
     bool blocked() const;
@@ -241,7 +232,6 @@ signals:
     void voicesDone(bool ok, const QString &reason, int waitSec);
     void mediaChanged();
     void mediaDone(bool ok, const QString &reason, int waitSec);
-    void guardChanged();
     void episodeRuleDone(bool ok, const QString &reason);
     void breakEnded(bool ok, const QString &reason, int waitSec);
     void pinVerified(bool ok, const QString &reason, int waitSec);
@@ -264,8 +254,6 @@ private:
     void storeVoices(const QJsonArray &voices);
     // The gateway's lists (an answer of /api/kids/media): kept, with the videos when it carried them.
     void applyMedia(const QByteArray &body, bool videos);
-    // Tell the guard whether kids mode is on (Android; nothing elsewhere).
-    void tellGuard();
     void setBusy(bool b);
     void leave();
     QString pinHash(const QString &pin) const;
@@ -315,7 +303,6 @@ private:
     QVariantList m_channels, m_songs;
     bool m_mediaLoading = false;
     bool m_mediaVideosPending = false;   // a loadMedia(true) came while a lighter one was on its way
-    QString m_guard;
     bool m_inUse = false;
     bool m_autoInside = false;      // now was in the schedule's window at the last look
     qint64 m_awaySince = 0;         // the app left the front (ms); 0 = it is in front

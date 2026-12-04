@@ -78,12 +78,6 @@ public:
     // Called from the JNI callback (already on the Qt thread).
     void openLink(const QString &id, int season, int episode);
 
-    // The remote's keys service (UmpGuard / UmpKeys.java, 06.11.2026): turned on in the TV's accessibility settings?
-    // Only then does «Домой» open our Home and the voice key reach us whatever the firmware does with it.
-    Q_INVOKABLE bool keysServiceOn() const;
-    // Those settings (Специальные возможности), where it is turned on. False: no such screen.
-    Q_INVOKABLE bool openKeysSettings();
-
 signals:
     // A launcher tile was clicked: open this title, at this episode when it has one (0 = none).
     void openTitle(const QString &id, int season, int episode);

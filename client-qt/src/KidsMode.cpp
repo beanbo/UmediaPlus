@@ -21,10 +21,6 @@
 
 #include <limits>
 
-#ifdef Q_OS_ANDROID
-#include <QJniObject>
-#include <QtCore/qnativeinterface.h>
-#endif
 
 namespace {
 
@@ -73,7 +69,6 @@ KidsMode::KidsMode(QObject *parent) : QObject(parent)
     m_breakTick->setInterval(5 * 1000);
     connect(m_breakTick, &QTimer::timeout, this, &KidsMode::recompute);
     connect(this, &KidsMode::activeChanged, this, [this] {
-        tellGuard();
         reportMode();
         if (active()) { refreshTime(); loadAskable(); }
         else { setWatching(false); emit timeChanged(); }
@@ -85,15 +80,10 @@ KidsMode::KidsMode(QObject *parent) : QObject(parent)
     connect(delivery, &QTimer::timeout, this, &KidsMode::flushIntervals);
     delivery->start();
     QTimer::singleShot(3000, this, [this] { flushIntervals(); reportMode(); if (active()) { refreshTime(); loadAskable(); } });
-    // The remote's «Домой»: the guard learns the mode now (it outlives the app), and whether it is on is asked
-    // again each time the app comes back — from the TV's settings, say.
-    tellGuard();
-    refreshGuard();
-    // …and «Сам включается»: the app in front again after a while away is the TV turned on anew.
+    // Re-evaluate the schedule when the app returns to the foreground.
     connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState s) {
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         if (s == Qt::ApplicationActive) {
-            refreshGuard();
             if (m_awaySince > 0) {
                 const qint64 away = now - m_awaySince;
                 m_awaySince = 0;
@@ -1255,41 +1245,6 @@ void KidsMode::decide(const QString &id, const QString &decision, const QString 
                                                                              : QStringLiteral("Нет связи с ПК"), 0);
         }
     });
-}
-
-// ---- the remote's «Домой» (stage 6, UmpGuard.java) ---------------------------------------------------
-
-void KidsMode::tellGuard()
-{
-#ifdef Q_OS_ANDROID
-    QJniObject::callStaticMethod<void>("org/umediaplus/UmpGuard", "setKidsMode", "(Landroid/content/Context;Z)V",
-                                       QNativeInterface::QAndroidApplication::context(), jboolean(active()));
-#endif
-}
-
-void KidsMode::refreshGuard()
-{
-    QString g;
-#ifdef Q_OS_ANDROID
-    g = QJniObject::callStaticMethod<jboolean>("org/umediaplus/UmpGuard", "enabled", "(Landroid/content/Context;)Z",
-                                               QNativeInterface::QAndroidApplication::context())
-            ? QStringLiteral("on") : QStringLiteral("off");
-#endif
-    if (g == m_guard)
-        return;
-    m_guard = g;
-    qInfo().noquote() << "KidsMode: the «Домой» guard is" << (g.isEmpty() ? QStringLiteral("not here") : g);
-    emit guardChanged();
-}
-
-bool KidsMode::openGuardSettings()
-{
-#ifdef Q_OS_ANDROID
-    return QJniObject::callStaticMethod<jboolean>("org/umediaplus/UmpGuard", "openSettings", "(Landroid/content/Context;)Z",
-                                                  QNativeInterface::QAndroidApplication::context());
-#else
-    return false;
-#endif
 }
 
 // ---- by voice (stage 5) ----------------------------------------------------------------------------

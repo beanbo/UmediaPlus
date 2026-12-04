@@ -6,7 +6,4 @@
 -->
 <resources>
     <string name="app_name">Umedia+</string>
-    <!-- Kids mode's door (UmpGuard): its name and description in the TV's accessibility settings. -->
-    <string name="guard_label">Umedia+: кнопки пульта</string>
-    <string name="guard_description">Кнопка «Домой» открывает главную Umedia+ (если подержать — главный экран телевизора), кнопка голоса в Umedia+ — пока держите, Трой слушает. В детском режиме «Домой» не выпускает из Umedia+, а другие приложения не открываются. Содержимое экрана служба не читает: видит только нажатые кнопки и какое приложение открылось.</string>
 </resources>
