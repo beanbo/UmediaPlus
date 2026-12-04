@@ -4,7 +4,8 @@
 #include "config.h"
 #include "DebugRelay.h"
 #include <QCoreApplication>
-#include <QDesktopServices>
+#include "GitHubUpdate.h"
+#include <memory>
 #include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -32,8 +33,7 @@ class Updater : public QObject
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(QString status READ status NOTIFY changed)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY changed)
-    Q_PROPERTY(int offeredVersion READ offeredVersion NOTIFY changed)
-    Q_PROPERTY(int currentVersion READ currentVersion CONSTANT)
+    Q_PROPERTY(QString actionLabel READ actionLabel NOTIFY changed)
     Q_PROPERTY(bool restarting READ restarting NOTIFY changed)   // restart() pressed: the app is going away
 public:
     QString buildLabel() const { return QStringLiteral(UMP_VERSION_NAME " · " UMP_BUILD_ID " · " UMP_BUILT_AT); }
@@ -59,7 +59,7 @@ public:
             if (result != m_deviceBuilds) { m_deviceBuilds = result; emit changed(); }
         });
     }
-    explicit Updater(QObject *parent = nullptr) : QObject(parent) {}
+    explicit Updater(QObject *parent = nullptr);
 
     bool available() const
     {
@@ -69,18 +69,13 @@ public:
         return false;
 #endif
     }
-    bool busy() const { return false; }
-    QString status() const { return m_status; }
-    bool updateAvailable() const { return false; }
-    int offeredVersion() const { return 0; }
-    int currentVersion() const { return UMP_VERSION_CODE; }
+    bool busy() const { return m_updates && m_updates->busy(); }
+    QString status() const { return m_updates ? m_updates->status() : QString(); }
+    bool updateAvailable() const { return m_updates && m_updates->hasUpdate(); }
+    QString actionLabel() const { return m_updates ? m_updates->actionLabel() : tr("Обновления для Android"); }
     bool restarting() const { return m_restarting; }
 
-    Q_INVOKABLE void update() {
-        const bool opened = QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/beanbo/UmediaPlus/releases/latest")));
-        setStatus(opened ? QStringLiteral("Открыта страница публичного релиза")
-                         : QStringLiteral("Скачайте APK на github.com/beanbo/UmediaPlus/releases"));
-    }
+    Q_INVOKABLE void update();
 
     Q_INVOKABLE void restart()
     {
@@ -106,12 +101,13 @@ public:
 
 signals:
     void changed();
+    void updateNotice(const QString &message);
 
 private:
-    void setStatus(const QString &message) { m_status = message; emit changed(); }
     bool m_restarting = false;
-    QString m_status;
+    bool m_presenting = false;
     QStringList m_deviceBuilds;
     bool m_buildCheck = false;
     QNetworkAccessManager m_nam;
+    std::unique_ptr<GitHubUpdate> m_updates;
 };

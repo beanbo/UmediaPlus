@@ -17,6 +17,8 @@ def main():
     values = set(re.findall(r'A: android:(?:name|permission)(?:\([^)]*\))?="([^"]+)"', manifest))
     if "android.permission.INTERNET" not in values:
         raise SystemExit("Cannot verify the app network permission in AndroidManifest.xml.")
+    if "android.permission.REQUEST_INSTALL_PACKAGES" not in values:
+        raise SystemExit("The user-confirmed self-update installer permission is missing.")
     excluded = {
         "android.permission.BIND_ACCESSIBILITY_SERVICE",
         "android.accessibilityservice.AccessibilityService",
@@ -24,7 +26,6 @@ def main():
         "android.service.notification.NotificationListenerService",
         "android.permission.READ_SMS",
         "android.permission.RECEIVE_SMS",
-        "android.permission.REQUEST_INSTALL_PACKAGES",
         "android.permission.QUERY_ALL_PACKAGES",
         "android.permission.WRITE_EXTERNAL_STORAGE",
     }

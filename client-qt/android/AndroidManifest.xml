@@ -24,6 +24,8 @@
          on, plain http:// is refused ("Cleartext HTTP traffic to cdn7.umedia.click not permitted").
          Every umedia CDN URL and every gateway URL (/conv copies, /dl) is plain http, hence
          android:usesCleartextTraffic="true" on <application> below. -->
+    <!-- Only for the owner's confirmed update of this installed app from its public GitHub release. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Writing our own tiles into the TV launcher's "continue watching" row. Granted at install
          time on Android TV; on a device without the TV provider the writes simply fail and the app
          carries on (see UmpWatchNext). -->
@@ -114,6 +116,13 @@
                 android:value="-- %%INSERT_APP_ARGUMENTS%% --" />
         </activity>
 
+        <provider
+            android:name="org.umediaplus.UmpUpdateInstaller$Files"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/ump_update_files" />
+        </provider>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.qtprovider"

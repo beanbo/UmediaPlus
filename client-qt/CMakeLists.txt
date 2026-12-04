@@ -36,8 +36,8 @@ else()
     set(UMP_DEBUG_TOOLS_INT 0)
 endif()
 # Use the same release version in the manifest and in the native library on every ABI.
-set(UMP_VERSION_CODE "130")
-set(UMP_VERSION_NAME "1.45.2")
+set(UMP_VERSION_CODE "131")
+set(UMP_VERSION_NAME "1.45.3")
 configure_file(config.h.in config.h @ONLY)
 
 qt_add_executable(umediaplus_client
@@ -80,7 +80,8 @@ qt_add_executable(umediaplus_client
     # What a UI STALL was blocked on: a watcher thread samples the GUI thread's stack during the stall
     # (Android; no-ops elsewhere) — tests/stall_sampler, tools/symbolize_stall.
     src/StallSampler.h   src/StallSampler.cpp
-    src/Updater.h
+    src/Updater.h src/Updater.cpp
+    src/GitHubUpdate.h src/GitHubUpdate.cpp
     src/TvBridge.h       src/TvBridge.cpp
     src/MicProbe.h       src/MicProbe.cpp
     src/Haiku.h          src/Haiku.cpp
@@ -136,6 +137,7 @@ qt_add_qml_module(umediaplus_client
     QML_FILES
         qml/Theme.qml
         qml/Dpad.qml
+        qml/SettingsNavigation.qml
         qml/Main.qml
         qml/components/GatewaySetup.qml
         qml/components/UMark.qml

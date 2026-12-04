@@ -36,12 +36,12 @@ Item {
     //
     // Shown only when there is something to install. It used to sit here permanently, which meant the
     // only way to learn whether a new build existed was to press it and sit through a download that
-    // usually ended in «Уже последняя версия». Updater now asks the gateway quietly at startup, and
+    // usually ended in «Уже последняя версия». Updater checks the public release quietly at startup, and
     // this row appears when the answer is yes. `busy` keeps it on screen for the duration of the
     // download — the pill's own label is the progress line, and losing it mid-download would also
     // shift searchIdx/gearIdx under the user's focus. Settings keeps its update row unconditionally:
     // that is where you go to ask the question on purpose.
-    readonly property bool updaterOn: Updater.available && DebugRelay.enabled
+    readonly property bool updaterOn: Updater.available && !kids
                                       && (Updater.updateAvailable || Updater.busy)
     readonly property int searchIdx: navKeys.length + (updaterOn ? 1 : 0)
     readonly property bool gearOn: !kids
@@ -1241,7 +1241,7 @@ Item {
     // that no longer exists and leave the top bar with no highlight at all. Remap explicitly (not
     // just clamp) so focus stays on the SAME control across the flip.
     onUpdaterOnChanged: {
-        if (dpad.r !== 0 || dpad.c < navKeys.length) return
+        if (!dpad || dpad.r !== 0 || dpad.c < navKeys.length) return
         dpad.set(0, updaterOn ? dpad.c + 1 : Math.max(navKeys.length, dpad.c - 1))
     }
 
@@ -1426,7 +1426,7 @@ Item {
                         }
                     }
                 }
-                // Debug OTA update (nav index navKeys.length when present): label doubles as the progress/status line.
+                // Public app update (nav index navKeys.length when present): label doubles as the progress/status line.
                 Rectangle {
                     visible: home.updaterOn
                     anchors.verticalCenter: parent.verticalCenter
@@ -1438,7 +1438,7 @@ Item {
                     Text {
                         id: updText
                         anchors.centerIn: parent
-                        text: Updater.busy || Updater.status !== "" ? Updater.status : "Обновить"
+                        text: Updater.actionLabel
                         font.family: Theme.font; font.pixelSize: 17; font.weight: 700
                         color: home.isFoc(0, home.navKeys.length) ? Theme.accent : Theme.text2
                     }
@@ -2144,6 +2144,28 @@ Item {
             horizontalAlignment: Text.AlignHCenter; color: "#f4f6fc"; font.pixelSize: 22
             text: Catalog.origin === "unet-loading" ? "Загружаем фильмы и сериалы из Unet…"
                 : "Каталог Unet не ответил. Проверьте сеть телевизора. Повторим через минуту."
+        }
+    }
+    Connections {
+        target: Updater
+        function onUpdateNotice(message) {
+            if (home.visible && !home.kids) {
+                updateMessage.text = message
+                updateMessageTimer.restart()
+            }
+        }
+    }
+    Timer { id: updateMessageTimer; interval: 6500 }
+    Rectangle {
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom; anchors.bottomMargin: 48
+        width: Math.min(parent.width - 96, 900); height: updateMessage.implicitHeight + 28
+        color: Theme.bgBase; radius: 14; border.color: Theme.text3; z: 15
+        visible: updateMessageTimer.running && home.visible && !home.kids
+        Text {
+            id: updateMessage; width: parent.width - 40; anchors.centerIn: parent
+            color: Theme.text1; font.family: Theme.font; font.pixelSize: 20
+            horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
         }
     }
 }

@@ -50,11 +50,8 @@ Item {
         { key: "voices", group: "side", cells: 0 },
         { key: "restart", group: "side", cells: 1 }
     ]
-    function focusSetting(key, col) {
-        var index = navRows.findIndex(function (row) { return row.key === key })
-        if (index >= 0 && navRows[index].cells > 0) dpad.set(index, col)
-    }
-    function isFoc(key) { return navRows[dpad.r] && navRows[dpad.r].key === key }
+    function focusSetting(key, col) { navigation.focusSetting(key, col) }
+    function isFoc(key) { return !!navigation.selected && navigation.selected.key === key }
     readonly property bool isAndroid: Qt.platform.os === "android"
 
     function activate(key, c) {
@@ -124,14 +121,14 @@ Item {
         }
     }
 
-    Dpad {
-        id: dpad
-        rowsFn: (function () { return st.navRows.map(function (row) { return row.cells }) })
-        onActivated: (r, c) => st.activate(st.navRows[r].key, c)
+    SettingsNavigation {
+        id: navigation
+        rows: st.navRows
+        onActivated: (key, col) => st.activate(key, col)
         onBack: st.back()
-        onRChanged: prefsFlick.scrollToRow(dpad.r)   // keep the focused row on-screen (IP row overflows)
+        onPreferenceMoved: row => { if (prefsFlick && row) prefsFlick.scrollToRow(row) }
     }
-    Keys.onPressed: (e) => { if (dpad.handle(e.key)) e.accepted = true }
+    Keys.onPressed: event => { if (navigation.handle(event.key)) event.accepted = true }
 
     Rectangle {
         anchors.fill: parent
@@ -171,7 +168,6 @@ Item {
                 width: parent.width
                 y: 32
                 spacing: 0
-                // Row 16 — the first of the rows in this card.
                 Rectangle {
                     anchors.horizontalCenter: parent.horizontalCenter
                     height: 50; width: rbT.implicitWidth + 48; radius: 12
@@ -199,11 +195,6 @@ Item {
                     color: Theme.text3; font.family: Theme.font; font.weight: 500; font.pixelSize: 13
                 }
 
-                // Row 17 — APPENDED, and appended HERE rather than to the preferences list on the
-                // left. Rows are addressed by index, and 16 already lives in this side card: a new
-                // row in the left list would make Down walk list → side card → back to the list.
-                // It also belongs here by subject — this and «Обновить каталог» are the two controls
-                // about the gateway connection itself.
                 Item { width: 1; height: 18 }
                 Rectangle {
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -251,7 +242,7 @@ Item {
                     border.width: st.isFoc("update") ? 2 : 1
                     Text {
                         id: upT; anchors.centerIn: parent
-                        text: Updater.status || "Открыть страницу релизов"
+                        text: Updater.actionLabel
                         color: st.isFoc("update") ? Theme.accent : Theme.text1
                         font.family: Theme.font; font.weight: 700; font.pixelSize: 16
                     }
@@ -265,16 +256,11 @@ Item {
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
                     width: 300; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap
-                    text: "Обновления Umedia+ доступны на GitHub"
+                    text: Updater.status || "Проверка новых версий на GitHub · для загрузки нажмите OK"
                     color: Theme.text3
                     font.family: Theme.font; font.weight: 500; font.pixelSize: 13
                 }
 
-                // Row 19 — the player engine (Android TV). APPENDED after 18, in this card, for the
-                // reason spelled out at row 16: rows are addressed by index, and inserting it next to
-                // «Аппаратное декодирование» in the list would renumber 14-17 in five places. Present
-                // but greyed off Android (the desktop only has libVLC), so the index is the same on
-                // every platform.
                 Item { width: 1; height: 18 }
                 Rectangle {
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -307,8 +293,6 @@ Item {
                     color: Theme.text3
                     font.family: Theme.font; font.weight: 500; font.pixelSize: 13
                 }
-                // Row 20 — voice commands («Трой, …») through the TV's microphone (Haiku.h). APPENDED
-                // after 18 for the same reason as 18 itself.
                 Item { width: 1; height: 18 }
                 Rectangle {
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -337,9 +321,6 @@ Item {
                     color: Theme.text3
                     font.family: Theme.font; font.weight: 500; font.pixelSize: 13
                 }
-                // Row 22 — the app started over in a fresh process (Updater.restart): the cure for a
-                // long day that left it slow. APPENDED after 20 for the same reason as 18 itself; on
-                // every platform (the desktop starts its own binary again).
                 Item { width: 1; height: 18 }
                 Rectangle {
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -383,9 +364,8 @@ Item {
             // Playback rows: the top. Sound rows (6-9): the sound card at the top of the view; the bottom
             // would leave its first rows above the view once «Ровная громкость» made it four rows tall.
             // Everything after: the bottom.
-            function scrollToRow(r) {
+            function scrollToRow(row) {
                 var bottom = Math.max(0, contentHeight - height)
-                var row = st.navRows[r]
                 contentY = !row || row.group === "playback" ? 0 : row.group === "sound" ? Math.min(bottom, soundSection.y) : bottom
             }
             Column {
@@ -466,16 +446,16 @@ Item {
                                 spacing: 12
                                 Rectangle {
                                     width: 42; height: 42; radius: 11
-                                    color: st.isFoc("sync") && dpad.c === 0 ? Theme.alpha(Theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.08)
-                                    border.color: st.isFoc("sync") && dpad.c === 0 ? Theme.accent : Qt.rgba(1, 1, 1, 0.12)
+                                    color: st.isFoc("sync") && navigation.column === 0 ? Theme.alpha(Theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.08)
+                                    border.color: st.isFoc("sync") && navigation.column === 0 ? Theme.accent : Qt.rgba(1, 1, 1, 0.12)
                                     Glyph { name: "minus"; size: 18; color: Theme.text1; anchors.centerIn: parent }
                                     MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onEntered: st.focusSetting("sync", 0); onClicked: { st.focusSetting("sync", 0); Settings.syncMs = Math.max(-1000, Settings.syncMs - 50) } }
                                 }
                                 Text { text: (Settings.syncMs > 0 ? "+" : "") + Settings.syncMs + " мс"; color: Theme.accent; font.family: Theme.font; font.weight: 700; font.pixelSize: 18; width: 92; horizontalAlignment: Text.AlignHCenter; anchors.verticalCenter: parent.verticalCenter }
                                 Rectangle {
                                     width: 42; height: 42; radius: 11
-                                    color: st.isFoc("sync") && dpad.c === 1 ? Theme.alpha(Theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.08)
-                                    border.color: st.isFoc("sync") && dpad.c === 1 ? Theme.accent : Qt.rgba(1, 1, 1, 0.12)
+                                    color: st.isFoc("sync") && navigation.column === 1 ? Theme.alpha(Theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.08)
+                                    border.color: st.isFoc("sync") && navigation.column === 1 ? Theme.accent : Qt.rgba(1, 1, 1, 0.12)
                                     Glyph { name: "plus"; size: 18; color: Theme.text1; anchors.centerIn: parent }
                                     MouseArea { anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onEntered: st.focusSetting("sync", 1); onClicked: { st.focusSetting("sync", 1); Settings.syncMs = Math.min(1000, Settings.syncMs + 50) } }
                                 }
@@ -647,7 +627,7 @@ Item {
         if (shelfEditor.item && shelfEditor.item.opened) { shelfEditor.item.remoteKey(dir); return }
         if (identityEditor.item && identityEditor.item.opened) { identityEditor.item.remoteKey(dir); return }
         const keys={left:Qt.Key_Left,right:Qt.Key_Right,up:Qt.Key_Up,down:Qt.Key_Down,ok:Qt.Key_Select,back:Qt.Key_Back}
-        if (keys[dir] !== undefined) dpad.handle(keys[dir])
+        if (keys[dir] !== undefined) navigation.handle(keys[dir])
     }
 
 }
