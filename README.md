@@ -4,6 +4,8 @@
 
 **[Скачать APK для телевизора](https://github.com/beanbo/UmediaPlus/releases/latest/download/UmediaPlus-TV.apk)** · [Первый запуск с флешки](docs/install-tv.md)
 
+Для Android 6 есть [отдельный предварительный APK](https://github.com/beanbo/UmediaPlus/releases/tag/android6-v1.45.3).
+
 Начиная с 1.45.3 Umedia+ сам показывает новые версии с GitHub на главном экране. Проверить вручную можно в **Настройки → Проверить обновление**.
 
 | Что хочется сделать | Что понадобится |
