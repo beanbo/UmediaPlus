@@ -20,14 +20,19 @@ internal sealed class GatewayWindow : Form {
     readonly ComboBox provider = new ComboBox();
     readonly TextBox model = new TextBox(), apiKey = Secret(), tmdb = Secret(), endpoint = new TextBox();
     readonly Label state = new Label(), address = new Label(), code = new Label();
+    readonly Label updateState = new Label();
     readonly Button start = new Button(), stop = new Button(), install = new Button();
+    readonly Button update = new Button();
     readonly CheckBox automatic = new CheckBox();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly string session = Guid.NewGuid().ToString("N");
+    readonly GatewayUpdate updater = new GatewayUpdate(userDir);
+    readonly Version version = GatewayUpdate.VersionOf(Application.ExecutablePath);
     string pin;
     string mediaToken = Guid.NewGuid().ToString("N");
     Process child;
-    bool checking, closing, stopping;
+    GatewayRelease updateOffer;
+    bool checking, closing, stopping, checkingUpdate, installingUpdate;
     static TextBox Secret() { return new TextBox { UseSystemPasswordChar = true }; }
     static string Protect(string value) {
         return Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(value),null,DataProtectionScope.CurrentUser));
@@ -47,9 +52,9 @@ internal sealed class GatewayWindow : Form {
             .Select(a => a.Address.ToString()).Distinct().ToArray();
     }
     bool Running { get { return child != null && !child.HasExited; } }
-    GatewayWindow() {
+    GatewayWindow(string[] args) {
         Text = "Umedia+ — домашний шлюз"; AutoScaleMode = AutoScaleMode.Dpi; Font = new Font("Segoe UI",10);
-        MinimumSize = new Size(585,580); Size = new Size(675,650); StartPosition = FormStartPosition.CenterScreen;
+        MinimumSize = new Size(585,580); Size = new Size(675,695); StartPosition = FormStartPosition.CenterScreen;
         var grid = new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(18), ColumnCount=2, AutoScroll=true };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,180)); grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100)); Controls.Add(grid);
         provider.DropDownStyle=ComboBoxStyle.DropDownList; provider.Items.AddRange(new object[]{"Выключен","OpenAI","Anthropic","Gemini","Compatible"});
@@ -62,16 +67,29 @@ internal sealed class GatewayWindow : Form {
         var buttons=new FlowLayoutPanel {AutoSize=true,Dock=DockStyle.Fill}; start.AutoSize=true; stop.AutoSize=true;
         buttons.Controls.Add(start); buttons.Controls.Add(stop); Add(grid,"Шлюз",buttons);
         state.MaximumSize=new Size(400,0); Add(grid,"Состояние",state);
+        update.Text="Проверить обновление"; Add(grid,"Шлюз "+version.ToString(3),update);
+        updateState.MaximumSize=new Size(400,0); Add(grid,"",updateState);
         pin=NewCode(); LoadConfig(); code.Text=pin;
         var ips=Addresses(); address.Text=ips.Length>0 ? string.Join("   ",ips) : "Подключите ПК к домашней сети";
-        start.Click += async (s,e) => await Apply();
+        start.Click += async (s,e) => await Apply(true);
         stop.Click += async (s,e) => { try { await StopOwned(); } catch(Exception ex) { state.Text=ex.Message; } };
         install.Click += async (s,e) => await InstallYouTube();
+        update.Click += async (s,e) => {
+            if (updateOffer == null) await CheckUpdate(); else await InstallUpdate();
+        };
         provider.SelectedIndexChanged += (s,e) => { apiKey.Clear(); model.Text=DefaultModel(provider.Text); endpoint.Enabled=provider.Text=="Compatible"; };
         endpoint.Enabled=provider.Text=="Compatible";
         timer.Interval=3000; timer.Tick += async (s,e) => await Check(); timer.Start();
-        Shown += async (s,e) => { if (Environment.GetCommandLineArgs().Contains("--start")) await Apply(); };
-        FormClosing += async (s,e) => { if (closing || !Running) return; e.Cancel=true; Enabled=false;
+        Shown += async (s,e) => {
+            bool restarted = args.Contains("--updated") || args.Contains("--update-restored");
+            if (args.Contains("--start")) await Apply(!restarted);
+            if (args.Contains("--updated")) updateState.Text="Шлюз обновлён до "+version.ToString(3)+".";
+            else if (args.Contains("--update-restored")) updateState.Text="Обновление не применилось. Восстановлена версия "+version.ToString(3)+".";
+            else await CheckUpdate();
+        };
+        FormClosing += async (s,e) => {
+            if (installingUpdate && !closing) { e.Cancel=true; return; }
+            if (closing || !Running) return; e.Cancel=true; Enabled=false;
             try { await StopOwned(); closing=true; Close(); } catch(Exception ex) { Enabled=true; state.Text=ex.Message; } };
     }
     static void Add(TableLayoutPanel grid,string caption,Control control) {
@@ -106,7 +124,7 @@ internal sealed class GatewayWindow : Form {
             else key.DeleteValue("UmediaPlusPublicGateway",false);
         }
     }
-    async Task Apply() {
+    async Task Apply(bool save) {
         if(provider.SelectedIndex>0 && (model.Text.Trim().Length==0 || apiKey.Text.Trim().Length==0)) {
             state.Text="Для Троя укажите модель и API-ключ или выберите «Выключен».";return;
         }
@@ -121,7 +139,7 @@ internal sealed class GatewayWindow : Form {
             if(IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(ep=>ep.Port==8770)) {
                 state.Text="Порт 8770 уже использует другая программа. Закройте её или другой экземпляр шлюза.";return;
             }
-            SaveConfig();
+            if (save) SaveConfig();
             var info = new ProcessStartInfo(Path.Combine(root,"ump_server.exe")) { WorkingDirectory=root, UseShellExecute=false,CreateNoWindow=true };
             var env=info.EnvironmentVariables;
             foreach(string k in env.Keys.Cast<string>().Where(k=>k.StartsWith("UMP_",StringComparison.OrdinalIgnoreCase)).ToArray()) env.Remove(k);
@@ -145,7 +163,7 @@ internal sealed class GatewayWindow : Form {
         return await Task.Run(()=>{using(var r=req.GetResponse()) using(var reader=new StreamReader(r.GetResponseStream())) return reader.ReadToEnd();});
     }
     async Task Check() {
-        if (stopping) return;
+        if (stopping || installingUpdate) return;
         stop.Enabled=Running;
         if(child!=null && child.HasExited) { state.Text="Шлюз завершился. Проверьте, что ZIP распакован целиком, и повторите запуск.";child.Dispose(); child=null; }
         if(checking || !start.Enabled || !Running) return;
@@ -172,15 +190,97 @@ internal sealed class GatewayWindow : Form {
             state.Text="YouTube готов. Нажмите «Сохранить и запустить».";
         } catch(Exception ex) {state.Text="Компоненты YouTube: "+ex.Message;} finally {install.Enabled=true;}
     }
+
+    async Task CheckUpdate() {
+        if (checkingUpdate || installingUpdate) return;
+        checkingUpdate=true; update.Enabled=false;
+        updateState.Text="Проверяю GitHub…";
+        try {
+            updateOffer=await Task.Run(()=>updater.Check(version,root));
+            if (IsDisposed) return;
+            update.Text=updateOffer==null ? "Проверить обновление" : "Обновить";
+            updateState.Text=updateOffer==null ? "Установлена актуальная версия шлюза."
+                : "Обновление найдено. После установки шлюз перезапустится.";
+        } catch (Exception ex) {
+            if (!IsDisposed) updateState.Text=ex is WebException ? "GitHub недоступен. Повторите проверку позже." : ex.Message;
+        } finally {
+            checkingUpdate=false;
+            if (!IsDisposed) update.Enabled=true;
+        }
+    }
+
+    async Task InstallUpdate() {
+        if (installingUpdate || checkingUpdate || stopping || !start.Enabled || !install.Enabled) return;
+        installingUpdate=true;
+        update.Enabled=start.Enabled=stop.Enabled=install.Enabled=false;
+        updateState.Text="Скачиваю и проверяю файлы шлюза…";
+        ProcessStartInfo previous = null;
+        try {
+            var offer=updateOffer;
+            string slot=await Task.Run(()=>updater.Prepare(offer,version));
+            if (slot==null) {
+                updateOffer=null; update.Text="Проверить обновление";
+                updateState.Text="Установлена актуальная версия шлюза.";
+                return;
+            }
+            await Task.Run(()=> {
+                using(var probe=Process.Start(new ProcessStartInfo(Path.Combine(slot,GatewayUpdate.Executable),"--check-staged") {
+                    WorkingDirectory=slot, UseShellExecute=false, CreateNoWindow=true
+                })) {
+                    if (probe==null) throw new IOException("Windows не запустила проверку новой версии.");
+                    if (!probe.WaitForExit(15000)) {
+                        probe.Kill();
+                        throw new IOException("Новая версия не успела пройти проверку.");
+                    }
+                    if (probe.ExitCode!=0) throw new IOException("Новая версия не прошла проверку запуска.");
+                }
+            });
+            previous=Running ? child.StartInfo : null;
+            updateState.Text="Устанавливаю обновление и перезапускаю шлюз…";
+            await StopOwned();
+            updater.StartInstall(slot,root,previous!=null);
+            closing=true;
+            Close();
+        } catch (Exception ex) {
+            try { if (!Running && previous!=null) child=Process.Start(previous); }
+            catch (Exception failure) { state.Text="Не удалось перезапустить шлюз. "+failure.Message; }
+            updateState.Text=ex is WebException ? "Загрузка с GitHub прервалась. Нажмите «Обновить» ещё раз." : ex.Message;
+        } finally {
+            installingUpdate=false;
+            if (!IsDisposed) { update.Enabled=start.Enabled=install.Enabled=true; stop.Enabled=Running; }
+        }
+    }
+
     [STAThread] static void Main(string[] args) {
         Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-        bool first;
-        using(var mutex=new Mutex(true,@"Local\UmediaPlusPublicGateway-"+Environment.UserName,out first)) {
-            if(!first){ MessageBox.Show("Окно шлюза уже открыто.","Umedia+");return; }
-            try { using(var form=new GatewayWindow()) {
-                if(args.Contains("--check")) { form.CreateControl(); return; }
-                Application.Run(form);
-            } } catch(Exception ex) { if(!args.Contains("--check")) MessageBox.Show(ex.Message,"Umedia+"); Environment.ExitCode=1; }
+        bool apply=args.Contains("--apply-update"), recover=args.Contains("--recover-update");
+        bool probe=args.Contains("--check-staged"), check=args.Contains("--check") || probe;
+        try {
+            if (probe) {
+                using(var form=new GatewayWindow(args)) form.CreateControl();
+                return;
+            }
+            using(var mutex=new Mutex(false,@"Local\UmediaPlusPublicGateway-"+Environment.UserName)) {
+                bool acquired;
+                try { acquired=mutex.WaitOne(apply || recover || args.Contains("--wait-update") ? 45000 : 0); }
+                catch (AbandonedMutexException) { acquired=true; }
+                if (!acquired) {
+                    if (!check) MessageBox.Show("Окно шлюза уже открыто.","Umedia+");
+                    return;
+                }
+                try {
+                    var updater=new GatewayUpdate(userDir);
+                    if (apply || recover) { updater.FinishInstall(root,recover); return; }
+                    if (!check && updater.ResumeInterrupted(root)) return;
+                    using(var form=new GatewayWindow(args)) {
+                        if (check) { form.CreateControl(); return; }
+                        Application.Run(form);
+                    }
+                } finally { mutex.ReleaseMutex(); }
+            }
+        } catch (Exception ex) {
+            if (!check) MessageBox.Show(ex.Message,"Umedia+");
+            Environment.ExitCode=1;
         }
     }
 }

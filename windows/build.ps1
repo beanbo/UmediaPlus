@@ -13,7 +13,13 @@ foreach ($name in @('', 'tools','data','licenses','docs')) {
     [IO.Directory]::CreateDirectory((Join-Path $out $name)) | Out-Null
 }
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$out\UmediaGateway.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Xml.Linq.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll "$PSScriptRoot\UmediaGateway.cs" "$PSScriptRoot\YouTubeTools.cs"
+$versionLine = Select-String -LiteralPath "$root\client-qt\CMakeLists.txt" -Pattern '^set\(UMP_VERSION_NAME "([0-9]+\.[0-9]+\.[0-9]+)"\)$'
+if (!$versionLine) { throw 'Gateway release version is missing.' }
+$version = $versionLine.Matches[0].Groups[1].Value
+$attributes = "$root\build-gateway\GatewayVersion.cs"
+@("using System.Reflection;", "[assembly: AssemblyVersion(`"$version.0`")]", "[assembly: AssemblyFileVersion(`"$version.0`")]") |
+    Set-Content -LiteralPath $attributes -Encoding ascii
+& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$out\UmediaGateway.exe" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Xml.Linq.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll "$PSScriptRoot\UmediaGateway.cs" "$PSScriptRoot\YouTubeTools.cs" "$PSScriptRoot\GatewayUpdate.cs" $attributes
 if ($LASTEXITCODE) { throw 'Windows launcher build failed.' }
 Copy-Item -LiteralPath "$root\build-gateway\server\ump_server.exe" -Destination $out
 foreach ($dll in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
