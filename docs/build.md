@@ -22,7 +22,7 @@
 
 ## Шлюз и окно Windows
 
-Установите инструменты Qt MinGW 13.1, Ninja, CMake и .NET Framework 4.8. В PowerShell из корня клона запустите `.\windows\build.ps1`. В папке `dist` появится архив для Windows x64. В нём уже есть библиотеки времени выполнения.
+Установите инструменты Qt MinGW 13.1, Ninja, CMake и .NET Framework 4.8. В PowerShell из корня клона запустите `.\windows\build.ps1`. В папке `dist` появится `UmediaPlus-Gateway-Windows-x64.zip` с библиотеками времени выполнения. Прикрепите актуальный ZIP к основному релизу и включите его в `SHA256SUMS.txt`. Если поменялся код шлюза, соберите архив из исходников этого релиза и укажите изменения шлюза в описании.
 
 Для проверки протоколов Троя включите тесты параметром CMake `-DUMP_BUILD_TESTS=ON` при `-DUMP_BUILD_CLIENT=OFF`, соберите цель `public_services_test` и запустите `ctest --test-dir build-gateway --output-on-failure`. Тест передаёт два последовательных сообщения каждому адаптеру и проверяет ответы на отказ провайдера.
 

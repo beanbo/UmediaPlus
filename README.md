@@ -4,6 +4,8 @@
 
 **[Универсальный APK](https://github.com/beanbo/UmediaPlus/releases/latest/download/UmediaPlus-TV.apk)** · **[Компактный APK для 32-битных ARM-телевизоров](https://github.com/beanbo/UmediaPlus/releases/latest/download/UmediaPlus-TV-armv7.apk)** · [Первый запуск с флешки](docs/install-tv.md)
 
+**[Скачать шлюз для Windows](https://github.com/beanbo/UmediaPlus/releases/latest/download/UmediaPlus-Gateway-Windows-x64.zip)** · [Установка и обновление шлюза](docs/gateway.md)
+
 Для Android 6 есть [отдельный предварительный APK](https://github.com/beanbo/UmediaPlus/releases/tag/android6-v1.45.3).
 
 Начиная с 1.45.3 Umedia+ сам показывает новые версии с GitHub на главном экране. Проверить вручную можно в **Настройки → Проверить обновление**.
