@@ -87,6 +87,7 @@ public:
     static int cueVersion();
     static QString cueText();
     static QString statsJson();
+    static int loadErrors();
     static QString drainLog();
 };
 #endif   // Q_OS_ANDROID

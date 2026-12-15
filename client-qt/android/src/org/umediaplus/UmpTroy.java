@@ -130,6 +130,19 @@ public final class UmpTroy {
         });
     }
 
+    /** Automatically hides the floating card when Troy opens a full-screen result on TV. */
+    public static void hide(final Activity a) {
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (overlay != null) overlay.hide();
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+    }
+
     /**
      * Pictures for the answer on the card (APK 75; drawn by Claude on the PC — tools/troy_show/troy_art.py), from
      * Haiku.cpp as JSON: {op: "begin", req} — pictures are coming for the answer now on the card; {op: "frames",

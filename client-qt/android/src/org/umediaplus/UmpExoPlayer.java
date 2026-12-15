@@ -614,6 +614,10 @@ public final class UmpExoPlayer {
         return statsJson;
     }
 
+    public int getLoadErrors() {
+        return pendingOpens > 0 ? 0 : loadErrorPolicy.loadErrors();
+    }
+
     public String drainLog() {
         return log.drain();
     }

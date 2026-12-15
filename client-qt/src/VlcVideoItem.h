@@ -94,6 +94,9 @@ class VlcVideoItem : public QQuickItem
     Q_PROPERTY(int volume READ volume NOTIFY volumeChanged)
     // libVLC cache fill 0..100 while buffering (#11). 100 == fully buffered; drives the buffering HUD.
     Q_PROPERTY(int bufferingPercent READ bufferingPercent NOTIFY bufferingPercentChanged)
+    // Per-media load errors observed by the active engine (ExoPlayer's UmpLoadErrorPolicy retries;
+    // 0 on libVLC). Lets PlayerScreen probe a gateway-hosted stream as soon as reads begin failing.
+    Q_PROPERTY(int loadErrorCount READ loadErrorCount NOTIFY loadErrorCountChanged)
     // Video fit mode (#26): 0 = fit (letterbox), 1 = fill (cover/crop), 2 = stretch. Cycled in the player.
     Q_PROPERTY(int fitMode READ fitMode WRITE setFitMode NOTIFY fitModeChanged)
     // Which engine plays the current media: "vlc" or "exo". Always "vlc" off Android.
@@ -169,6 +172,7 @@ public:
     void setSubtitleScale(qreal s);
     int volume() const { return m_volume; }
     int bufferingPercent() const { return m_bufferingPercent; }
+    int loadErrorCount() const { return m_loadErrorCount; }
     int fitMode() const { return m_fitMode; }
     void setFitMode(int m);
     QString engineName() const;
@@ -264,6 +268,7 @@ signals:
     void subtitleAppearanceChanged();
     void volumeChanged();
     void bufferingPercentChanged();
+    void loadErrorCountChanged();
     void fitModeChanged();
     void engineChanged();
     void subtitleTextChanged();
@@ -527,6 +532,7 @@ private:
     qreal   m_subtitleScale = 1.0;
     int     m_volume = 100;           // last-known audio volume (#37)
     int     m_bufferingPercent = 100; // libVLC cache fill while buffering (#11)
+    int     m_loadErrorCount = 0;     // ExoPlayer per-media load error retries
     int     m_fitMode = 0;            // 0 fit / 1 fill / 2 stretch (#26)
     bool    m_audioOnly = false;      // see the audioOnly property
     int     m_startMs = 0;            // see the startMs property (one-shot, taken by play())

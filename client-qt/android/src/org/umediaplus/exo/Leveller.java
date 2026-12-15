@@ -36,17 +36,20 @@ public final class Leveller {
 
     static final double TARGET_DB = -20.0;
     static final double RATIO = 4.0;
-    static final double MAX_BOOST_DB = 15.0;
+    static final double MAX_BOOST_DB = 13.0;
     static final double MAX_CUT_DB = 18.0;
     static final double GATE_DB = -48.0;
+    static final double REL_GATE_DB = 12.0;     // BS.1770-style relative gate in dB: pauses >12 dB below active speech hold gain
     static final double LOUDNESS_TAU_S = 0.4;
-    static final double GAIN_DOWN_TAU_S = 0.5;
-    static final double GAIN_UP_TAU_S = 2.0;
-    static final double COMP_THRESHOLD_DB = TARGET_DB + 4.0;
+    static final double PROG_UP_TAU_S = 0.8;    // active program level (dB) rises quickly on speech/music
+    static final double PROG_DOWN_TAU_S = 3.5;  // decays in dB so quiet scenes after explosions open within ~3-4 s
+    static final double GAIN_DOWN_TAU_S = 0.6;
+    static final double GAIN_UP_TAU_S = 3.5;
+    static final double COMP_THRESHOLD_DB = TARGET_DB + 3.5;
     static final double COMP_RATIO = 4.0;
     static final double COMP_KNEE_DB = 6.0;
     static final double COMP_ATTACK_S = 0.005;
-    static final double COMP_RELEASE_S = 0.25;
+    static final double COMP_RELEASE_S = 0.30;
     static final double LIMIT_RELEASE_S = 0.08;
     static final double CEILING = 32767.0 * 0.8912509381337456;   // -1 dBFS
     static final double CENTRE_LIFT_DB = 3.0;
@@ -62,17 +65,21 @@ public final class Leveller {
     private double[] weights = new double[0];
     private int centre = -1;
 
-    // ---- K-weighting: a high shelf, then a high pass (b = 1, -2, 1), on the detector downmix ----
+    // ---- K-weighting per channel (ITU-R BS.1770): summing energy after per-channel filtering avoids
+    //      stereo phase cancellation on wide music / LtRt surround-encoded 2.0 tracks (09.12.2026). ----
     private double sb0, sb1, sb2, sa1, sa2;
     private double ha1, ha2;
-    private double x1, x2, y1, y2, z1, z2;
+    private double[] x1 = new double[0], x2 = new double[0];
+    private double[] y1 = new double[0], y2 = new double[0];
+    private double[] z1 = new double[0], z2 = new double[0];
 
     // ---- per-block coefficients ----
-    private double loudCoef, attCoef, relCoef, downCoef, upCoef, limRelCoef, fadeStep;
+    private double loudCoef, progUpCoef, progDownCoef, attCoef, relCoef, downCoef, upCoef, limRelCoef, fadeStep;
 
     // ---- state ----
     private double loudEnv;      // mean square over ~0.4 s
-    private double fastEnv;      // mean square, 5 ms up / 250 ms down
+    private double progDb = -60; // running active program level in dB (0.8 s up / 3.5 s down) for the relative gate
+    private double fastEnv;      // mean square, 5 ms up / 300 ms down
     private double agcDb;        // the slow leveller's gain
     private double limR = 1;     // limiter reduction, 0..1
     private double amount;       // 0 = off .. 1 = on (the fade)
@@ -103,6 +110,12 @@ public final class Leveller {
         rate = sr;
         weights = detectorWeights(ch);
         centre = ch >= 5 ? 2 : -1;   // FL FR FC ... in Android's and FFmpeg's order alike
+        x1 = new double[ch];
+        x2 = new double[ch];
+        y1 = new double[ch];
+        y2 = new double[ch];
+        z1 = new double[ch];
+        z2 = new double[ch];
 
         double k = Math.tan(Math.PI * 1681.974450955533 / sr);
         double q = 0.7071752369554196;
@@ -122,6 +135,8 @@ public final class Leveller {
 
         double blockS = (double) BLOCK / sr;
         loudCoef = Math.exp(-blockS / LOUDNESS_TAU_S);
+        progUpCoef = Math.exp(-blockS / PROG_UP_TAU_S);
+        progDownCoef = Math.exp(-blockS / PROG_DOWN_TAU_S);
         attCoef = Math.exp(-blockS / COMP_ATTACK_S);
         relCoef = Math.exp(-blockS / COMP_RELEASE_S);
         downCoef = Math.exp(-blockS / GAIN_DOWN_TAU_S);
@@ -138,8 +153,14 @@ public final class Leveller {
 
     /** Back to neutral (a new stream, or after the fade-out finished). */
     public void reset() {
-        x1 = x2 = y1 = y2 = z1 = z2 = 0;
+        Arrays.fill(x1, 0);
+        Arrays.fill(x2, 0);
+        Arrays.fill(y1, 0);
+        Arrays.fill(y2, 0);
+        Arrays.fill(z1, 0);
+        Arrays.fill(z2, 0);
         loudEnv = fastEnv = 0;
+        progDb = -60;
         agcDb = 0;
         limR = 1;
         amount = 0;
@@ -150,7 +171,12 @@ public final class Leveller {
 
     /** A seek: the filters forget the old waveform, the film's level stays known. */
     public void flush() {
-        x1 = x2 = y1 = y2 = z1 = z2 = 0;
+        Arrays.fill(x1, 0);
+        Arrays.fill(x2, 0);
+        Arrays.fill(y1, 0);
+        Arrays.fill(y2, 0);
+        Arrays.fill(z1, 0);
+        Arrays.fill(z2, 0);
     }
 
     /** False when the samples would come out unchanged: off, no boost, nothing left to fade out. */
@@ -181,7 +207,7 @@ public final class Leveller {
         final double[] w = weights;
         final int c0 = centre;
 
-        // Pass 1: the level, the envelopes and the wanted gain of every block.
+        // Pass 1: per-channel K-weighted energy, envelopes, relative-gated AGC and fast compressor.
         for (int b = 0; b < nb; b++) {
             final int f0 = b * BLOCK;
             final int n = Math.min(BLOCK, frames - f0);
@@ -191,44 +217,62 @@ public final class Leveller {
 
             double sumSq = 0;
             double peak = 0;
-            double px1 = x1, px2 = x2, py1 = y1, py2 = y2, pz1 = z1, pz2 = z2;
-            for (int i = 0; i < n; i++) {
-                final int base = (f0 + i) * ch;
-                double dm = 0;
-                for (int c = 0; c < ch; c++) {
-                    double s = pcm[base + c];
-                    if (c == c0) s *= lift;
-                    dm += w[c] * s;
+            for (int c = 0; c < ch; c++) {
+                final double wc = w[c];
+                final boolean isCentre = (c == c0);
+                if (wc <= 0) {
+                    for (int i = 0; i < n; i++) {
+                        double s = pcm[(f0 + i) * ch + c];
+                        double a = s < 0 ? -s : s;
+                        if (a > peak) peak = a;
+                    }
+                    continue;
+                }
+                double px1 = x1[c], px2 = x2[c], py1 = y1[c], py2 = y2[c], pz1 = z1[c], pz2 = z2[c];
+                double chSq = 0;
+                for (int i = 0; i < n; i++) {
+                    double s = pcm[(f0 + i) * ch + c];
+                    if (isCentre) s *= lift;
                     double a = s < 0 ? -s : s;
                     if (a > peak) peak = a;
+                    double y = sb0 * s + sb1 * px1 + sb2 * px2 - sa1 * py1 - sa2 * py2;
+                    double z = y - 2 * py1 + py2 - ha1 * pz1 - ha2 * pz2;
+                    px2 = px1;
+                    px1 = s;
+                    py2 = py1;
+                    py1 = y;
+                    pz2 = pz1;
+                    pz1 = z;
+                    chSq += z * z;
                 }
-                double y = sb0 * dm + sb1 * px1 + sb2 * px2 - sa1 * py1 - sa2 * py2;
-                double z = y - 2 * py1 + py2 - ha1 * pz1 - ha2 * pz2;
-                px2 = px1;
-                px1 = dm;
-                py2 = py1;
-                py1 = y;
-                pz2 = pz1;
-                pz1 = z;
-                sumSq += z * z;
+                // Denormals after a long silence would slow the filter down to a crawl on a TV CPU.
+                x1[c] = Math.abs(px1) < TINY ? 0 : px1;
+                x2[c] = Math.abs(px2) < TINY ? 0 : px2;
+                y1[c] = Math.abs(py1) < TINY ? 0 : py1;
+                y2[c] = Math.abs(py2) < TINY ? 0 : py2;
+                z1[c] = Math.abs(pz1) < TINY ? 0 : pz1;
+                z2[c] = Math.abs(pz2) < TINY ? 0 : pz2;
+                sumSq += wc * chSq;
             }
-            // Denormals after a long silence would slow the filter down to a crawl on a TV CPU.
-            x1 = Math.abs(px1) < TINY ? 0 : px1;
-            x2 = Math.abs(px2) < TINY ? 0 : px2;
-            y1 = Math.abs(py1) < TINY ? 0 : py1;
-            y2 = Math.abs(py2) < TINY ? 0 : py2;
-            z1 = Math.abs(pz1) < TINY ? 0 : pz1;
-            z2 = Math.abs(pz2) < TINY ? 0 : pz2;
 
             final double ms = sumSq / n / FULL_SCALE_SQ;
             loudEnv = ms + (loudEnv - ms) * loudCoef;
             fastEnv = ms > fastEnv ? ms + (fastEnv - ms) * attCoef : ms + (fastEnv - ms) * relCoef;
             final double level = 10 * Math.log10(loudEnv + 1e-12);
             if (level > GATE_DB) {
+                progDb = level > progDb
+                        ? level + (progDb - level) * progUpCoef
+                        : level + (progDb - level) * progDownCoef;
                 double want = (TARGET_DB - level) * (1 - 1 / RATIO);
                 if (want > MAX_BOOST_DB) want = MAX_BOOST_DB;
                 else if (want < -MAX_CUT_DB) want = -MAX_CUT_DB;
-                agcDb = want + (agcDb - want) * (want < agcDb ? downCoef : upCoef);
+                if (want < agcDb) {
+                    // Turning down: always track louder passages promptly.
+                    agcDb = want + (agcDb - want) * downCoef;
+                } else if (level >= progDb - REL_GATE_DB) {
+                    // Turning up: hold through short dialogue pauses; lift sustained quiet scenes.
+                    agcDb = want + (agcDb - want) * upCoef;
+                }
             }
             final double compDb = -reductionDb(10 * Math.log10(fastEnv + 1e-12) + agcDb);
             final double gainDb = amount * (agcDb + compDb);
@@ -358,24 +402,25 @@ public final class Leveller {
         return 0;
     }
 
+    /** Per-channel energy weights matching a stereo downmix without phase cancellation. */
     private static double[] detectorWeights(int ch) {
         double[] w = new double[ch];
         if (ch == 1) {
-            w[0] = 1;
+            w[0] = 1.0;
         } else if (ch == 2) {
             w[0] = w[1] = 0.5;
         } else if (ch == 5) {
-            // 5.0: FL FR FC BL BR. What a stereo downmix makes of it (centre and surrounds at -3 dB
-            // into each side), halved to one mono level.
+            // 5.0: FL FR FC BL BR. Energy weights matching stereo fold-down (centre at -3 dB into both sides = 0.5).
             w[0] = w[1] = 0.5;
-            w[2] = 0.7071;
-            w[3] = w[4] = 0.3536;
+            w[2] = 0.5;
+            w[3] = w[4] = 0.25;
         } else if (ch >= 6) {
-            // 5.1 / 7.1: FL FR FC LFE BL BR [SL SR]; the LFE is left out, as a downmix leaves it.
+            // 5.1 / 7.1: FL FR FC LFE BL BR [SL SR]; LFE excluded from loudness detector.
             w[0] = w[1] = 0.5;
-            w[2] = 0.7071;
-            w[3] = 0;
-            for (int c = 4; c < ch; c++) w[c] = 0.3536;
+            w[2] = 0.5;
+            w[3] = 0.0;
+            double sw = 0.5 / (ch - 4);
+            for (int c = 4; c < ch; c++) w[c] = sw;
         } else {
             for (int c = 0; c < ch; c++) w[c] = 1.0 / ch;
         }

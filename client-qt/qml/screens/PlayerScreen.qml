@@ -17,6 +17,7 @@ Item {
     // «Музыка» on a music video («Трой, включи клип …», ytv_<id>): the same song in the music player, from
     // about the same second (Main.swapToSong — the music player's «Клип» goes the other way).
     signal swapSong(string query, int posMs)
+    signal openRecognizedSong(var info)
     property bool swapping: false              // the host is looking for it
     readonly property bool isClip: String(entry.id || "").indexOf("ytv_") === 0
     // Any YouTube video from the «YouTube» tab is a ytv_ too (entry.youtube, docs/25): not a music video —
@@ -46,7 +47,27 @@ Item {
     readonly property bool clipRadio: isMusicClip && !ambient
     signal playlistNextRequested()
     property bool playlistExhausted: false
-    readonly property bool canNext: hasNext || clipRadio || (entry.playlistHasNext === true && !playlistExhausted)
+    signal nextMovie(var movie)
+    readonly property bool hasNextMovie: filmQueue.hasNext
+    readonly property bool movieKeyFocus: filmPlaylist.visible || (filmQueue.available
+        && (isFoc("collection") || isFoc("next")))
+    MovieCollection {
+        id: filmQueue
+        eligible: player.ready && player.visible && !player.pip && !player.ambient && !player.kv3d
+                  && !player.isClip && !player.isSeries && !player.noSave && player.tType === "movie"
+        filmId: String(player.entry.id || "")
+        filmName: player.tTitle
+        year: player.tYear
+        imdbId: player.tImdbId || Catalog.imdbIdFor(filmId)
+        onFailed: message => { if (!filmPlaylist.visible) player.toast(message, "close") }
+        onPlay: movie => {
+            player.saveProgress(true)
+            filmPlaylist.close()
+            player.nextMovie(movie)
+            player.focusOn("play")
+        }
+    }
+    readonly property bool canNext: hasNextMovie || hasNext || clipRadio || (entry.playlistHasNext === true && !playlistExhausted)
     property var clipNext: null          // {ref, title, artist, poster}
     property bool clipAsked: false
     property bool clipGoPending: false   // the end came (or «дальше») before the answer
@@ -127,11 +148,273 @@ Item {
 
     // Resolved by the Streams seam from the gateway: real Umedia URL + CDN headers + audio info.
     property var streamInfo: ({})
+    property string streamInfoEntryId: ""
+    property string showDirectRefId: ""
+    property string showDirectRef: ""
     property string overrideSource: ""
     readonly property string effectiveSource: overrideSource || Settings.sourceFor(String(entry.id || ""),t.offers || [],String(entry.src || ""))
     property int pendingCopyMs: -1
     property int lastMoviePosition: 0
     property bool choosingCopy: false
+    // ---- automatic gateway-loss failover (gateway cache/prepared/download/local -> direct umedia) ----
+    readonly property string resolvedDirectRef: {
+        var sid = player.streamId !== "" ? player.streamId : String(entry.id || "")
+        var sameEntry = streamInfoEntryId === String(entry.id || "")
+        var hint = (sameEntry && streamInfo && streamInfo.directRef) ? String(streamInfo.directRef)
+                 : (sameEntry && streamInfo && streamInfo.tvSeries && streamInfo.tvSeries.ref) ? String(streamInfo.tvSeries.ref)
+                 : (entry.ref !== undefined && entry.ref !== "") ? String(entry.ref)
+                 : (player.t.ref !== undefined && player.t.ref !== "") ? String(player.t.ref)
+                 : (showDirectRefId === String(entry.id || "") ? showDirectRef : "")
+        return UmediaDirect.refFor(sid, player.tPoster, hint)
+    }
+    readonly property bool playingGatewayStream: videoUrl !== ""
+        && (Streams.isGatewayUrl(videoUrl)
+            || streamInfo.source === "cache" || streamInfo.source === "prepared" || streamInfo.source === "download")
+    readonly property bool gatewayFallbackAllowed: !player.ambient && !player.kv3d && !player.isClip
+        && !(entry.url !== undefined && entry.url !== "")
+        && !(KidsMode.active && player.t.oneViewing === true)
+        && Settings.directMode !== "off"
+    readonly property bool canGatewayFallback: playingGatewayStream && gatewayFallbackAllowed && resolvedDirectRef !== ""
+    property string gwCheckToken: ""
+    property string gwFailoverToken: ""
+    property bool gwFailoverUrgent: false
+    property bool gwFailoverDeferred: false
+    property bool gwFailoverAttempted: false
+    property bool gwPendingEnded: false
+    property int gwBufferingMs: 0
+    property int gwProbeElapsedMs: 0
+    property int gwLastPos: -1
+    readonly property bool gatewayRecovering: gwFailoverToken !== ""
+        || (gwCheckToken !== "" && (gwFailoverUrgent || gwPendingEnded))
+    function resetGatewayFailover() {
+        gwConfirmTimer.stop()
+        gwFailoverGuard.stop()
+        gwCheckToken = ""
+        gwFailoverToken = ""
+        gwFailoverUrgent = false
+        gwFailoverDeferred = false
+        gwFailoverAttempted = false
+        gwPendingEnded = false
+        gwBufferingMs = 0
+        gwProbeElapsedMs = 0
+        gwLastPos = -1
+    }
+    function failoverPositionMs() {
+        var pos = vlc.positionMs
+        if (pos > 0) {
+            if (!player.resumed && player.resumeMs > 3000 && pos < 3000) return player.resumeMs
+            return pos
+        }
+        if (player.lastMoviePosition > 0) return player.lastMoviePosition
+        return 0
+    }
+    function isPrematureGatewayEnd() {
+        if (!player.canGatewayFallback || player.opening) return false
+        var dur = vlc.durationMs
+        if (dur <= 0) return false
+        var margin = Math.min(15000, Math.max(3000, Math.floor(dur * 0.15)))
+        return player.failoverPositionMs() < dur - margin && !player.inCredits
+    }
+    function nearEpisodeEndWhilePlaying() {
+        return vlc.status === "playing" && vlc.playing && vlc.durationMs > 0
+            && (vlc.durationMs - vlc.positionMs) <= 15000
+    }
+    function checkGatewayForFailover(urgent) {
+        if (!player.canGatewayFallback || player.opening) return
+        if (player.gwFailoverToken !== "") {
+            if (urgent && !player.gwFailoverUrgent) {
+                player.gwFailoverUrgent = true
+                player.armLoading()
+            }
+            return
+        }
+        if (player.gwCheckToken !== "") {
+            if (urgent) player.gwFailoverUrgent = true
+            return
+        }
+        gwConfirmTimer.stop()
+        if (UmediaDirect.active) {
+            if (!urgent && !player.gwPendingEnded && !vlc.playing && vlc.status === "paused") {
+                player.gwFailoverDeferred = true
+                return
+            }
+            if (!urgent && !player.gwPendingEnded && player.nearEpisodeEndWhilePlaying()) return
+            player.gwPendingEnded = false
+            player.startGatewayFailover(urgent || vlc.status !== "playing")
+            return
+        }
+        player.gwFailoverUrgent = urgent
+        player.gwCheckToken = "gwchk:" + player._openTag + ":" + (++player._openSeq)
+        Streams.checkGatewayHealth(player.gwCheckToken, urgent)
+    }
+    function handleGatewayHealthChecked(token, ok, elapsedMs) {
+        if (!token || token !== player.gwCheckToken) return
+        player.gwCheckToken = ""
+        var urgent = player.gwFailoverUrgent
+        var wasPendingEnded = player.gwPendingEnded
+        player.gwPendingEnded = false
+        if (ok) {
+            player.gwFailoverUrgent = false
+            player.gwFailoverAttempted = false
+            if (vlc.status === "error") {
+                player.loadingShown = false
+                loadingTimer.stop()
+            }
+            if (wasPendingEnded && vlc.status === "ended" && vlc.source !== "")
+                player.handleStreamEnded()
+            return
+        }
+        if (!player.canGatewayFallback || player.opening) {
+            player.gwFailoverUrgent = false
+            return
+        }
+        // Still playing smoothly and the probe failed fast (e.g. ConnectionRefused during a brief
+        // gateway restart): wait 4 s and confirm once before abandoning the LAN cache.
+        var smoothPlaying = !urgent && !wasPendingEnded && vlc.status === "playing" && vlc.playing
+        if (smoothPlaying && elapsedMs < 3000) {
+            DebugRelay.mark("gateway-probe refused fast (" + elapsedMs + "ms) while playing — confirming in 4s")
+            gwConfirmTimer.restart()
+            return
+        }
+        Streams.markGatewayDown()
+        if (!urgent && !wasPendingEnded && !vlc.playing && vlc.status === "paused") {
+            player.gwFailoverUrgent = false
+            player.gwFailoverDeferred = true
+            return
+        }
+        if (!urgent && !wasPendingEnded && player.nearEpisodeEndWhilePlaying()) {
+            player.gwFailoverUrgent = false
+            return
+        }
+        player.startGatewayFailover(urgent || wasPendingEnded || vlc.status !== "playing")
+    }
+    function startGatewayFailover(urgent) {
+        if (!player.canGatewayFallback || player.opening || player.gwFailoverToken !== "") return
+        var ref = player.resolvedDirectRef
+        if (!ref) return
+        gwConfirmTimer.stop()
+        player.gwFailoverUrgent = urgent
+        player.gwFailoverDeferred = false
+        player.gwFailoverAttempted = true
+        player.gwFailoverToken = "gwfail:" + player._openTag + ":" + (++player._openSeq)
+        player._openT0 = Date.now()
+        DebugRelay.mark("gateway-lost -> resolving direct " + ref + " s" + (entry.s || 0) + "e" + (entry.e || 0)
+                        + (urgent ? " (urgent)" : " (background)"))
+        if (urgent) player.armLoading()
+        gwFailoverGuard.restart()
+        Streams.resolveDirectAsync(ref, entry.s || 0, entry.e || 0, player.gwFailoverToken)
+    }
+    function finishGatewayFailover(result) {
+        gwFailoverGuard.stop()
+        player.gwFailoverToken = ""
+        var urgent = player.gwFailoverUrgent
+        player.gwFailoverUrgent = false
+        var info = result || ({})
+        if (!info.videoUrl || info.videoUrl === "") {
+            DebugRelay.mark("gateway-lost -> direct failed in " + (Date.now() - player._openT0) + "ms"
+                            + " status=" + (info.httpStatus || 0)
+                            + (info.browserVerification === true ? " verify" : ""))
+            if (!urgent && vlc.status === "playing" && vlc.playing)
+                return
+            var lostPos = player.failoverPositionMs()
+            if (lostPos > 0) player.lastMoviePosition = lostPos
+            player.finishOpen(info)
+            return
+        }
+        if (!urgent && !UmediaDirect.active && vlc.status === "playing" && vlc.playing) {
+            DebugRelay.mark("gateway-lost -> gateway recovered before switch, keeping LAN stream")
+            return
+        }
+        if (!urgent && !vlc.playing && vlc.status === "paused") {
+            player.gwFailoverDeferred = true
+            DebugRelay.mark("gateway-lost -> user paused during resolve, deferring switch to resume")
+            return
+        }
+        var merged = Object.assign({}, info)
+        if (merged.credits === undefined && player.creditsInfo !== null) merged.credits = player.creditsInfo
+        if (merged.intro === undefined && player.introInfo !== null) merged.intro = player.introInfo
+        var targetMs = player.failoverPositionMs()
+        player.saveProgress(true)
+        if (targetMs > 0) {
+            player.lastMoviePosition = targetMs
+            player.pendingCopyMs = targetMs
+        }
+        player.resumed = false
+        player._stallMs = 0
+        player._stallKicks = 0
+        player.gwBufferingMs = 0
+        player.gwFailoverAttempted = false
+        DebugRelay.mark("gateway-lost -> direct ok in " + (Date.now() - player._openT0) + "ms"
+                        + " at " + targetMs + " ms src=" + (merged.source || "umedia"))
+        player.finishOpen(merged)
+        player.toast("Шлюз недоступен — переключено напрямую")
+    }
+    function handleStreamEnded() {
+        player.saveProgress(true)   // I12: persist the (near-complete) final position before advancing
+        // Kids mode: the day's time ran out during this episode — it was allowed to finish, and that is all.
+        // A YouTube video of an allowed channel (stage 6) plays nothing after itself: back to the kids Home.
+        if (KidsMode.active && (player.kidsLastEp || player.isClip)) { player.back(); return }
+        // nextVerified, not hasNext: never advance on our own into an episode we only assumed
+        // exists (see the property's comment).
+        if (player.stopAfterEpisode) { player.back(); return }
+        if (Settings.autoNext && player.nextVerified && !player.nextDismissed && player.ready)
+            player.goNext()
+    }
+    Timer {
+        id: gwConfirmTimer
+        interval: 4000
+        onTriggered: {
+            if (player.canGatewayFallback && !player.opening && !player.gatewayRecovering)
+                player.checkGatewayForFailover(true)
+        }
+    }
+    Timer {
+        id: gwFailoverGuard
+        interval: 25000
+        onTriggered: if (player.gwFailoverToken !== "") {
+            DebugRelay.mark("gateway-failover-timeout " + player.gwFailoverToken)
+            player.finishGatewayFailover({ httpStatus: 0, retryable: true })
+        }
+    }
+    Timer {
+        id: gwHealthWatch
+        interval: 2000
+        repeat: true
+        running: player.ready && player.canGatewayFallback && !player.opening && !player.gatewayRecovering && !player.scrubbing
+        onTriggered: {
+            if (vlc.status === "buffering" || (vlc.playing && vlc.positionMs === player.gwLastPos && vlc.status !== "paused")) {
+                player.gwBufferingMs += gwHealthWatch.interval
+                if (player.gwBufferingMs >= 4000) {
+                    player.gwBufferingMs = 0
+                    player.checkGatewayForFailover(true)
+                    return
+                }
+            } else {
+                player.gwLastPos = vlc.positionMs
+                player.gwBufferingMs = 0
+            }
+            if (vlc.playing && !player.gwFailoverAttempted && !gwConfirmTimer.running && player.gwCheckToken === "") {
+                player.gwProbeElapsedMs += gwHealthWatch.interval
+                if (player.gwProbeElapsedMs >= 10000) {
+                    player.gwProbeElapsedMs = 0
+                    player.checkGatewayForFailover(false)
+                }
+            }
+        }
+    }
+    Connections {
+        target: UmediaDirect
+        function onActiveChanged() {
+            if (UmediaDirect.active && player.canGatewayFallback && !player.opening && !player.gatewayRecovering) {
+                if (!vlc.playing && vlc.status === "paused") {
+                    player.gwFailoverDeferred = true
+                    return
+                }
+                if (player.nearEpisodeEndWhilePlaying()) return
+                player.startGatewayFailover(vlc.status !== "playing")
+            }
+        }
+    }
     readonly property bool needsUmediaBrowser: !videoUrl && streamInfo.browserVerification === true
     readonly property int recoveryPositionMs: needsUmediaBrowser ? (lastMoviePosition || openAtMs()) : 0
     property string localCopyToken: ""
@@ -185,7 +468,7 @@ Item {
     }
     onVerificationProfileChanged: { if (verificationOpen) dismissVerification(); verificationResult = "" }
     function retryStream(gatewayRequired) {
-        if (needsUmediaBrowser && lastMoviePosition > 0) { pendingCopyMs=lastMoviePosition; resumed=false }
+        if ((needsUmediaBrowser || !videoUrl) && lastMoviePosition > 0) { pendingCopyMs=lastMoviePosition; resumed=false }
         const sameTv = gatewayRequired && canVerifyHere && streamInfo.tvSeries
         openStream(true, gatewayRequired && !sameTv, sameTv ? streamInfo.tvSeries : null)
     }
@@ -593,12 +876,10 @@ Item {
     property int kv3dRetries: 0
     Timer { id: kv3dRetry; interval: 1500; onTriggered: player.openStream() }
     function kv3dRemoteKey(k) {
-        if (entry.scene === "photos") {
-            RemoteRelay.enqueue("kv3dkey", { key: k, scene: "photos" })
-        } else {
-            RemoteRelay.enqueue("kv3dkey", { key: k })
-            if (k === "back") player.back()
-        }
+        var arg = { key: k }
+        if (entry.scene) arg.scene = entry.scene
+        RemoteRelay.enqueue("kv3dkey", arg)
+        if (entry.scene !== "photos" && k === "back") player.back()
     }
     function kv3dKey(e) {
         var k = e.key === Qt.Key_Left ? "left" : e.key === Qt.Key_Right ? "right" : e.key === Qt.Key_Up ? "up"
@@ -622,7 +903,7 @@ Item {
         // While the next stream is being resolved the item still holds the PREVIOUS media: its
         // position under the NEW entry's key would be a lie (see openStream).
         if (player.opening) return
-        if (vlc.durationMs <= 0) return
+        if (vlc.durationMs <= 0 || vlc.positionMs < 0) return
         if (!force && Math.abs(vlc.positionMs - lastSavedMs) < 2000) return
         lastSavedMs = vlc.positionMs
         var key = JSON.stringify([Settings.profileName, entry.id, entry.s || 0, entry.e || 0])
@@ -776,6 +1057,7 @@ Item {
     property string childSessionKey: ""
     function openStream(refreshYouTube, gatewayRequired, tvPlan) {
         if (verificationOpen) dismissVerification()
+        player.resetGatewayFailover()
         localCopyToken = ""
         if (KidsMode.active && !player.ambient) {
             const key = JSON.stringify([entry.id,entry.s||0,entry.e||0])
@@ -820,8 +1102,7 @@ Item {
         }
         Streams.resolveAsync(sid, entry.s || 0, entry.e || 0, player.effectiveSource,
                              "", "", player.openToken,
-                             UmediaDirect.refFor(sid, entry.poster !== undefined ? entry.poster : "",
-                                                 entry.ref || player.t.ref || ""), refreshYouTube === true, player.childSession,
+                             player.resolvedDirectRef, refreshYouTube === true, player.childSession,
                              gatewayRequired === true || (KidsMode.active && player.t.oneViewing === true))
     }
     function finishOpen(info) {
@@ -841,7 +1122,14 @@ Item {
     }
     Connections {
         target: Streams
+        function onGatewayHealthChecked(token, reachable, elapsedMs) {
+            player.handleGatewayHealthChecked(token, reachable, elapsedMs)
+        }
         function onResolvedReady(token, result) {
+            if (token && token === player.gwFailoverToken) {
+                player.finishGatewayFailover(result)
+                return
+            }
             if (token && token === player.localCopyToken) {
                 player.localCopyToken = ""
                 if (player.waitingForLocalCopy && result && (result.videoUrl || result.httpStatus === 403)) {
@@ -884,6 +1172,14 @@ Item {
     function applyStream(info) {
         tvEpisodeStarted = false
         streamInfo = info
+        streamInfoEntryId = String(entry.id || "")
+        if (info && info.directRef && entry.id !== undefined) {
+            showDirectRefId = String(entry.id)
+            showDirectRef = String(info.directRef)
+        } else if (info && info.tvSeries && info.tvSeries.ref && entry.id !== undefined) {
+            showDirectRefId = String(entry.id)
+            showDirectRef = String(info.tvSeries.ref)
+        }
         videoUrl = streamInfo.videoUrl || ""
         vlc.httpUserAgent = streamInfo.userAgent || ""
         vlc.httpReferrer = streamInfo.referer || ""
@@ -1054,6 +1350,14 @@ Item {
     }
     function goNext() {
         if (entry.youtubePlaylist) { if (canNext) playlistNextRequested(); return }
+        if (player.hasNextMovie) {
+            if (filmPlaylist.visible) return
+            if (!filmQueue.busy) {
+                player.toast("Ищем источник для следующего фильма…", "search")
+                filmQueue.choose(filmQueue.index + 1)
+            }
+            return
+        }
         if (player.nextTarget === null) { player.clipAdvance(); return }   // a clip: the radio's next one
         if (KidsMode.active && (player.kidsLastEp || KidsMode.timeState === "over" || KidsMode.timeState === "bed")) {
             saveProgress(true)
@@ -1141,7 +1445,24 @@ Item {
             r.frac = vlc.positionMs / vlc.durationMs
             return r
         }
-        return { handled: false }                     // the song and «Моё»: the music player's
+        if (cmd === "song") {
+            if (KidsMode.active || player.ambient || player.kv3d) return { handled: false }
+            if (player.isMusicClip) {
+                r.title = player.tTitle
+                r.artist = ""
+                r.cover = player.tPoster.indexOf("http") === 0 ? player.tPoster : ""
+                return r
+            }
+            var vgen = arguments.length >= 6 ? arguments[5] : 0
+            if (!AudioTools.available || player.opening || (player.videoUrl === "" && !player.streamInfo.audioUrl)) {
+                var why = !AudioTools.available ? "Распознавание треков работает через шлюз" : "Видео ещё загружается"
+                Qt.callLater(function () { if (vgen > 0) Haiku.songRecognizeResult(vgen, false, "", "", "", why) })
+                return { handled: true, pending: true }
+            }
+            player.recognizeCurrentSong(vgen)
+            return { handled: true, pending: true }
+        }
+        return { handled: false }                     // «Моё»: the music player's
     }
 
     // ---- player extras: speed(#10) chapters(#11) sleep(#12) normalize(#13) sub-scale(#15) A-B(#16) ----
@@ -1218,8 +1539,13 @@ Item {
     property bool leaderSkipped: false
     property bool introSkipped: false
     property string skipToast: ""
+    property string toastIcon: "check"
     Timer { id: skipToastTimer; interval: 3000; onTriggered: player.skipToast = "" }
-    function toast(text) { player.skipToast = text; skipToastTimer.restart() }   // the host's word (a failed swap)
+    function toast(text, icon) {
+        player.toastIcon = icon || "check"
+        player.skipToast = text
+        skipToastTimer.restart()
+    }
     Connections {
         target: vlc
         function onPositionMsChanged() {
@@ -1236,8 +1562,7 @@ Item {
                 player.introSkipped = true
                 DebugRelay.mark("skip intro " + player.introSeg.startMs + " -> " + player.introSeg.endMs)
                 vlc.seek(player.introSeg.endMs)
-                player.skipToast = "Заставка пропущена"
-                skipToastTimer.restart()
+                player.toast("Заставка пропущена")
             }
         }
     }
@@ -1388,7 +1713,127 @@ Item {
     }
     function dismissNext() { nextDismissed = true }
     property int errIdx: 0        // focus inside the error overlay: 0 = Повторить, 1 = Назад
-    onStreamIdChanged: errIdx = 0
+    // ---- digital-stream song recognition («Что за песня играет в этом фильме?») ------------------
+    readonly property bool canRecognize: !KidsMode.active && !player.ambient && !player.kv3d
+                                         && !player.isMusicClip && AudioTools.available
+    property bool recognizeBusy: false
+    property var recognizeResult: null       // {title, artist, album, year, genre, cover, rawCover, query, ytMusicRef, ytMusicTitle, ytMusicPoster}
+    property int recognizeIdx: 0             // 0 = Открыть в Музыке, 1 = В «Моё» (when ytMusicRef), last = Закрыть
+    property bool recognizeSaved: false
+    property int _recSeq: 0
+    readonly property bool recognizePopShown: recognizeResult !== null && !player.pip && !player.ambient
+    readonly property var recognizeActions: {
+        if (!recognizeResult) return []
+        var a = [{ id: "open", text: "Открыть в Музыке" }]
+        if (String(recognizeResult.ytMusicRef || "") !== "")
+            a.push({ id: "save", text: player.recognizeSaved ? "В «Моё» ✓" : "В «Моё»" })
+        a.push({ id: "close", text: "Закрыть" })
+        return a
+    }
+    Timer {
+        id: recognizeHideTimer
+        interval: 22000
+        onTriggered: player.dismissRecognize()
+    }
+    function dismissRecognize() {
+        recognizeHideTimer.stop()
+        player.recognizeResult = null
+        player.recognizeIdx = 0
+        player.recognizeSaved = false
+    }
+    function currentAudioStreamIndex() {
+        var tr = vlc.audioTracks
+        for (var i = 0; i < tr.length; i++) {
+            if (tr[i].id === vlc.audioTrack) return i
+        }
+        return 0
+    }
+    function recognizeCurrentSong(voiceGen) {
+        if (!player.canRecognize) {
+            if (voiceGen > 0) Haiku.songRecognizeResult(voiceGen, false, "", "", "", "Распознавание треков работает через шлюз")
+            else player.toast("Распознавание треков работает через шлюз")
+            return
+        }
+        if (player.recognizeBusy) {
+            if (voiceGen > 0) Haiku.songRecognizeResult(voiceGen, false, "", "", "", "Уже слушаю трек…")
+            else player.toast("Уже слушаю трек…")
+            return
+        }
+        var srcUrl = String(player.videoUrl || "")
+        var audioUrl = String((player.streamInfo && player.streamInfo.audioUrl) || "")
+        if (srcUrl === "" && audioUrl === "") {
+            if (voiceGen > 0) Haiku.songRecognizeResult(voiceGen, false, "", "", "", "Видео ещё загружается")
+            else player.toast("Видео ещё загружается")
+            return
+        }
+        player.dismissRecognize()
+        player.recognizeBusy = true
+        var seq = ++player._recSeq
+        var reqEntryId = String(entry.id || "")
+        var params = {
+            url: srcUrl,
+            audioUrl: audioUrl,
+            id: reqEntryId,
+            s: entry.s || 0,
+            e: entry.e || 0,
+            posMs: Math.max(0, vlc.positionMs),
+            userAgent: String((player.streamInfo && player.streamInfo.userAgent) || ""),
+            referer: String((player.streamInfo && player.streamInfo.referer) || ""),
+            audioTrack: player.currentAudioStreamIndex()
+        }
+        DebugRelay.mark("recognize start " + reqEntryId + " @" + params.posMs + "ms track=" + params.audioTrack)
+        AudioTools.recognizeTrack(params, function (ok, data, error) {
+            if (seq !== player._recSeq || String(entry.id || "") !== reqEntryId) return
+            player.recognizeBusy = false
+            if (!ok || !data) {
+                var errMsg = error || "Не удалось распознать трек"
+                DebugRelay.mark("recognize error: " + errMsg)
+                if (voiceGen > 0) Haiku.songRecognizeResult(voiceGen, false, "", "", "", errMsg)
+                else player.toast(errMsg)
+                return
+            }
+            if (data.found !== true || !data.title) {
+                DebugRelay.mark("recognize miss")
+                if (voiceGen > 0) Haiku.songRecognizeResult(voiceGen, false, "", "", "", "Трек в этом фрагменте не распознан")
+                else player.toast("Трек в этом фрагменте не распознан")
+                return
+            }
+            DebugRelay.mark("recognize hit: " + (data.artist || "") + " — " + data.title)
+            player.recognizeResult = data
+            player.recognizeIdx = 0
+            player.recognizeSaved = String(data.ytMusicRef || "") !== "" && Watchlist.has(String(data.ytMusicRef))
+            recognizeHideTimer.restart()
+            if (voiceGen > 0) {
+                Haiku.songRecognizeResult(voiceGen, true, String(data.title || ""), String(data.artist || ""),
+                                          String(data.rawCover || ""), "")
+            }
+        })
+    }
+    function runRecognizeAction(id) {
+        var res = player.recognizeResult
+        if (!res) return
+        recognizeHideTimer.restart()
+        if (id === "close") { player.dismissRecognize(); return }
+        if (id === "save") {
+            var ref = String(res.ytMusicRef || "")
+            if (ref === "") return
+            var title = String(res.ytMusicTitle || "")
+            if (title === "") title = (res.artist ? res.artist + " — " : "") + (res.title || "")
+            var card = { id: ref, title: title, poster: String(res.ytMusicPoster || res.cover || ""),
+                         type: "movie", source: "ytmusic" }
+            Catalog.rememberTitle(card)
+            if (!Watchlist.has(ref)) Watchlist.toggle(ref, card)
+            player.recognizeSaved = true
+            player.toast("Сохранено в «Моё»: " + title)
+            return
+        }
+        if (id === "open") {
+            player.saveProgress(true)
+            player.dismissRecognize()
+            player.openRecognizedSong(res)
+        }
+    }
+    onStreamIdChanged: { errIdx = 0; player.dismissRecognize(); player.recognizeBusy = false; ++player._recSeq }
 
     // ---- D-pad grid ------------------------------------------------------------------------------
     // One grid line per VISUAL line: ←/→ walk the controls that sit next to each other on screen, ↑/↓
@@ -1414,8 +1859,10 @@ Item {
         // the owner found the bottom band too busy, and the audio-sync −/+ there went unused.
         var tr = [{ k: "rew" }, { k: "play" }, { k: "ff" }]        // transport, on the left…
         if (player.canNext) tr.push({ k: "next" })
+        if (filmQueue.available) tr.push({ k: "collection" })
         if (player.isSeries) tr.push({ k: "series" })   // «Серии» — first pill, series only
         if (player.isMusicClip) tr.push({ k: "song" })        // «Музыка» — a music video only
+        if (player.canRecognize) tr.push({ k: "recognize" })  // «Трек» — Shazam current film/video audio
         if (player.hasYouTubeDetails) tr.push({ k: "youtubeDetails" })
         if (!KidsMode.active) tr.push({ k: "more" })     // …and «Настройки», on the right (not for children)
         g.push(tr)
@@ -1424,7 +1871,7 @@ Item {
 
     // Highlight only when the plain controls own the input (a popup/panel/PiP takes focus away, and
     // leaving the ring painted underneath made it look like focus was in two places at once).
-    readonly property bool dpadOwns: pop === "" && !extrasOpen && !nextPopShown && !pip && !youtubeDetailsOpen
+    readonly property bool dpadOwns: pop === "" && !extrasOpen && !nextPopShown && !recognizePopShown && !pip && !youtubeDetailsOpen
     function cellAt(r, c) {
         var g = player.grid
         return (r >= 0 && r < g.length && c >= 0 && c < g[r].length) ? g[r][c] : null
@@ -1469,6 +1916,7 @@ Item {
         if (k === "back") player.back()
         else if (k === "pip") player.requestPip()
         else if (k === "series") player.goToSeries()
+        else if (k === "collection") filmPlaylist.open()
         else if (k === "rtx") player.toggleRtx()     // was a bare Settings flip — no reload, no resume
         else if (k === "skip") player.skipIntro()
         else if (k === "seek" || k === "play") vlc.togglePlay()
@@ -1476,6 +1924,7 @@ Item {
         else if (k === "ff") player.jumpNow(10000)
         else if (k === "next") player.goNext()       // was nextEp(): the mouse path saves progress first, this didn't
         else if (k === "song") player.toSong()
+        else if (k === "recognize") player.recognizeCurrentSong(0)
         else if (k === "youtubeDetails") player.showYouTubeDetails()
         else if (k === "more") player.openExtras()
     }
@@ -1535,7 +1984,7 @@ Item {
         id: dpad
         rowsFn: (function () { return player.grid.map(function (row) { return row.length }) })
         // Panels/popups own the keys while open; PiP hands input back to the host window.
-        active: player.dpadOwns && vlc.status !== "error"
+        active: player.dpadOwns && !(vlc.status === "error" && !player.gatewayRecovering)
         onActivated: (r, c) => player.activate(r, c)
         onBack: player.pop !== "" ? player.closePop(true) : player.back()
         onRChanged: player.rememberFocus()
@@ -1548,6 +1997,14 @@ Item {
             handlePlayerKey({key:keys[direction], isAutoRepeat:false, accepted:false})
     }
     function handlePlayerKey(e) {
+        if (filmPlaylist.visible) { filmPlaylist.handle(e.key); e.accepted = true; return }
+        if (filmQueue.busy && player.isBackKey(e.key)) {
+            filmQueue.cancel()
+            player.skipToast = ""
+            player.wake()
+            e.accepted = true
+            return
+        }
         if (finishPin.opened) { finishPin.handleKey(e); e.accepted=true; return }
         if (player.askToFinish) {
             if (player.isBackKey(e.key)) { player.askToFinish=false; player.back() }
@@ -1572,7 +2029,7 @@ Item {
         player.wake()
         // Error overlay owns the keys (the Dpad is disabled in this state): ←/→ pick Повторить/Назад,
         // OK activates, Back leaves. Without this the remote was dead on the error screen.
-        if (vlc.status === "error" && !player.opening) {
+        if (vlc.status === "error" && !player.opening && !player.gatewayRecovering) {
             if (e.key === Qt.Key_Left) { player.errIdx=Math.max(0,player.errIdx-1); e.accepted=true }
             else if (e.key === Qt.Key_Right) { player.errIdx=Math.min(player.errorActions.length-1,player.errIdx+1); e.accepted=true }
             else if (player.isOkKey(e.key)) {
@@ -1612,6 +2069,18 @@ Item {
                 if (items[player.popIdx]) player.applyPop(player.pop, String(items[player.popIdx].id))
                 player.closePop(false); e.accepted = true
             } else if (player.isBackKey(e.key)) { player.closePop(true); e.accepted = true }
+            return
+        }
+        if (player.recognizePopShown) {
+            var rlen = player.recognizeActions.length
+            recognizeHideTimer.restart()
+            if (e.key === Qt.Key_Left) { player.recognizeIdx = Math.max(0, player.recognizeIdx - 1); e.accepted = true }
+            else if (e.key === Qt.Key_Right) { player.recognizeIdx = Math.min(rlen - 1, player.recognizeIdx + 1); e.accepted = true }
+            else if (player.isOkKey(e.key)) {
+                if (player.recognizeActions[player.recognizeIdx])
+                    player.runRecognizeAction(player.recognizeActions[player.recognizeIdx].id)
+                e.accepted = true
+            } else if (player.isBackKey(e.key)) { player.dismissRecognize(); e.accepted = true }
             return
         }
         if (player.nextPopShown) {
@@ -1655,6 +2124,7 @@ Item {
         }
         if (e.key === Qt.Key_Space) { vlc.togglePlay(); e.accepted = true; return }
         if (e.key === Qt.Key_M) { player.openExtras(); e.accepted = true; return }
+        if (e.key === Qt.Key_S && player.canRecognize) { player.recognizeCurrentSong(0); e.accepted = true; return }
         if (e.key === Qt.Key_I && player.inIntroWindow) { player.skipIntro(); e.accepted = true; return }
         if (e.key === Qt.Key_BracketLeft)  { player.cycleSpeed(-1); e.accepted = true; return }
         if (e.key === Qt.Key_BracketRight) { player.cycleSpeed(1);  e.accepted = true; return }
@@ -1673,7 +2143,7 @@ Item {
     Timer {
         id: loadingTimer
         interval: 3000
-        onTriggered: if (!player.ambient && (player.opening || (player.awaitingOutput && vlc.status !== "error"))) player.loadingShown = true
+        onTriggered: if (!player.ambient && (player.opening || player.gatewayRecovering || (player.awaitingOutput && vlc.status !== "error"))) player.loadingShown = true
     }
     // Every path that (re)starts a stream comes through here — drop any pending scrub with it, so a
     // proposal made against the old file can't land on the new one 3 s later.
@@ -1692,7 +2162,7 @@ Item {
         id: stallWatch
         interval: 2000
         repeat: true
-        running: player.ready && vlc.playing && !player.scrubbing && vlc.status !== "error"
+        running: player.ready && vlc.playing && !player.scrubbing && vlc.status !== "error" && !player.gatewayRecovering
         onTriggered: {
             if (vlc.positionMs !== player._stallLastPos) {
                 player._stallLastPos = vlc.positionMs
@@ -1758,6 +2228,7 @@ Item {
         else if (name === "extras") player.openExtras()         // «Настройки», as the remote opens it
         else if (name === "pop")    { player.extrasOpen = false; player.popIdx = player.popStartIdx(arg); player.pop = arg }
         else if (name === "grab")   player.grabToImage(function (r) { r.saveToFile(arg); DebugRelay.mark("SCRIPT grabbed " + arg) })
+        else if (name === "recognize") player.recognizeCurrentSong(0)
         else if (name === "stats")  player.statsOpen = arg !== "0"
         else if (name === "back")   player.back()
         else if (name === "open") {   // another media in the SAME player item, as auto-next does it
@@ -1857,10 +2328,12 @@ Item {
         player.focusOn("play")   // default focus = play/pause (not the audio line, empty until tracks load)
         player.wake()   // show chrome, then start the auto-hide countdown
     }
-    Component.onDestruction: { dismissVerification(); DebugRelay.mark("player-closing"); saveProgress(true); WatchSessions.end(historySession); if (childSession) KidsMode.viewingEvent(childSession,"closed"); Haiku.filmMuted = false; if (!player.noSave || player.kv3d) RemoteRelay.pushState({}); vlc.stop(); vlc.setKeepScreenOn(false); DebugRelay.mark("player-closed") }   // #10: clear now-playing
+    Component.onDestruction: { player.resetGatewayFailover(); dismissVerification(); DebugRelay.mark("player-closing"); saveProgress(true); WatchSessions.end(historySession); if (childSession) KidsMode.viewingEvent(childSession,"closed"); Haiku.filmMuted = false; if (!player.noSave || player.kv3d) RemoteRelay.pushState({}); vlc.stop(); vlc.setKeepScreenOn(false); DebugRelay.mark("player-closed") }   // #10: clear now-playing
 
     // Auto-next mutates `entry` in place (the Loader stays alive) — reload here.
     onEntryChanged: {
+        player.resetGatewayFailover()
+        if (String(entry.id || "") !== showDirectRefId) { showDirectRefId = ""; showDirectRef = "" }
         if (verificationOpen) dismissVerification()
         verificationResult = ""
         if (childSessionKey && childSessionKey !== JSON.stringify([entry.id,entry.s||0,entry.e||0])) {
@@ -1957,6 +2430,12 @@ Item {
                 if (!player.openedThere(player.resumeMs)) vlc.seek(player.resumeMs)
             } else undo("no resume in " + d)
         }
+        function onLoadErrorCountChanged() {
+            if (vlc.loadErrorCount > 0 && player.canGatewayFallback && !player.opening && !player.gatewayRecovering) {
+                var urgent = vlc.status === "buffering" || player.awaitingOutput
+                player.checkGatewayForFailover(urgent)
+            }
+        }
         function onStatusChanged() {
             if (player.pauseAfterStyle && vlc.status==="playing") { player.pauseAfterStyle=false; vlc.pause() }
             if (player.opening) return   // the previous media's news: the next one is being resolved
@@ -1970,7 +2449,20 @@ Item {
                     return
                 }
             }
-            if (vlc.status === "error") { player.loadingShown = false; loadingTimer.stop(); if (player.ambient) player.ambientFailed() }
+            if (vlc.status === "error") {
+                if (player.canGatewayFallback) {
+                    if (player.gwFailoverToken !== "") {
+                        if (!player.gwFailoverUrgent) { player.gwFailoverUrgent = true; player.armLoading() }
+                        return
+                    }
+                    if (!player.gatewayRecovering) {
+                        DebugRelay.mark("gateway-stream error at " + player.failoverPositionMs() + " ms — probing gateway")
+                        player.checkGatewayForFailover(true)
+                        return
+                    }
+                }
+                player.loadingShown = false; loadingTimer.stop(); if (player.ambient) player.ambientFailed()
+            }
             if (player.clipRadio) console.log("Player: clip " + String(entry.id) + " status " + vlc.status
                                               + " at " + vlc.positionMs + "/" + vlc.durationMs)
             // A clip the radio chose that will not play (removed, blocked): on to the one after it.
@@ -1985,15 +2477,17 @@ Item {
             // media's, and acting on it saved this entry as watched and auto-advanced again.
             if (vlc.status === "ended" && vlc.source !== "" && player.ambient) { player.ambientEnded(); return }
             if (vlc.status === "ended" && vlc.source !== "") {
-                player.saveProgress(true)   // I12: persist the (near-complete) final position before advancing
-                // Kids mode: the day's time ran out during this episode — it was allowed to finish, and that is all.
-                // A YouTube video of an allowed channel (stage 6) plays nothing after itself: back to the kids Home.
-                if (KidsMode.active && (player.kidsLastEp || player.isClip)) { player.back(); return }
-                // nextVerified, not hasNext: never advance on our own into an episode we only assumed
-                // exists (see the property's comment).
-                if (player.stopAfterEpisode) { player.back(); return }
-                if (Settings.autoNext && player.nextVerified && !player.nextDismissed && player.ready)
-                    player.goNext()
+                if (player.isPrematureGatewayEnd()) {
+                    if (player.gwFailoverToken !== "") {
+                        if (!player.gwFailoverUrgent) { player.gwFailoverUrgent = true; player.armLoading() }
+                        return
+                    }
+                    player.gwPendingEnded = true
+                    DebugRelay.mark("gateway-stream ended early at " + player.failoverPositionMs() + "/" + vlc.durationMs + " ms — probing gateway")
+                    player.checkGatewayForFailover(true)
+                    return
+                }
+                player.handleStreamEnded()
             }
         }
         // Once playback advances, the video has started — drop the loading overlay immediately.
@@ -2021,7 +2515,14 @@ Item {
                 vlc.pause()
                 return
             }
-            if (vlc.playing) idleTimer.restart()
+            if (vlc.playing) {
+                idleTimer.restart()
+                if (player.gwFailoverDeferred && player.canGatewayFallback && !player.opening && !player.gatewayRecovering) {
+                    player.gwFailoverDeferred = false
+                    if (UmediaDirect.active) player.startGatewayFailover(false)
+                    else player.checkGatewayForFailover(false)
+                }
+            }
             else { player.wake(); if (player.ready) player.saveProgress(true) }   // I12: save on pause/stop
             player.pushNowPlaying()   // #10: reflect the new play/pause state on the phone pad
         }
@@ -2621,11 +3122,19 @@ Item {
                     }
                     CtrlBtn { icon: "forward10"; label: "+10"; focused: player.isFoc("ff"); onHoverEntered: player.focusOn("ff"); onClicked: { player.focusOn("ff"); player.jumpNow(10000) } }
                     Rectangle { visible: player.canNext; width: 1; height: 40; color: Qt.rgba(1, 1, 1, 0.14); anchors.verticalCenter: parent.verticalCenter }
-                    CtrlBtn { visible: player.canNext; icon: "skipForward"; label: player.hasNext ? "След. серия" : "След. клип"; focused: player.isFoc("next"); onHoverEntered: player.focusOn("next"); onClicked: { player.focusOn("next"); player.goNext() } }
+                    CtrlBtn { visible: player.canNext; icon: "skipForward"; label: player.hasNextMovie ? (filmQueue.busy ? "Проверяем источник…" : "Следующий фильм") : player.hasNext ? "След. серия" : "След. клип"; focused: player.isFoc("next"); onHoverEntered: player.focusOn("next"); onClicked: { player.focusOn("next"); player.goNext() } }
                 }
                 Row {
                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                     spacing: 14
+                    PillToggle {
+                        visible: filmQueue.available
+                        icon: "listPlus"; label: "Коллекция"
+                        sub: "Фильм " + (filmQueue.index + 1) + " из " + filmQueue.parts.length
+                        focused: player.isFoc("collection")
+                        onHoverEntered: player.focusOn("collection")
+                        onClicked: { player.focusOn("collection"); filmPlaylist.open() }
+                    }
                     // «Серии» — the show's page, opened on the season being watched. Series only.
                     PillToggle {
                         visible: player.isSeries
@@ -2643,6 +3152,15 @@ Item {
                         focused: player.isFoc("song")
                         onHoverEntered: player.focusOn("song")
                         onClicked: { player.focusOn("song"); player.toSong() }
+                    }
+                    PillToggle {
+                        visible: player.canRecognize
+                        icon: "audioLines"; label: "Трек"
+                        sub: player.recognizeBusy ? "Слушаю…" : "Что играет?"
+                        active: player.recognizeBusy || player.recognizePopShown
+                        focused: player.isFoc("recognize")
+                        onHoverEntered: player.focusOn("recognize")
+                        onClicked: { player.focusOn("recognize"); player.recognizeCurrentSong(0) }
                     }
                     PillToggle {
                         visible: player.hasYouTubeDetails
@@ -2699,6 +3217,151 @@ Item {
                 player.saveProgress(true)
                 player.hideYouTubeDetails()
                 player.playYouTubeRecommendation(item)
+            }
+        }
+    }
+
+    // ---- digital-stream song recognition pill + result card --------------------------------------
+    Rectangle {
+        z: 22
+        visible: player.recognizeBusy && !player.pip && !player.ambient
+        anchors.right: parent.right; anchors.rightMargin: 56
+        anchors.top: parent.top; anchors.topMargin: 112
+        height: 54; width: recBusyRow.implicitWidth + 40; radius: 27
+        color: Qt.rgba(0.055, 0.062, 0.095, 0.92)
+        border.color: Theme.alpha(Theme.accent, 0.65); border.width: 2
+        Row {
+            id: recBusyRow
+            anchors.centerIn: parent
+            spacing: 12
+            Glyph { name: "audioLines"; size: 22; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+            Text {
+                text: "Узнаём, что за трек играет…"
+                color: Theme.text1; font.family: Theme.font; font.weight: 700; font.pixelSize: 18
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+    }
+
+    Loader {
+        property bool built: false
+        active: built || player.recognizePopShown
+        onLoaded: Qt.callLater(function () { built = true })
+        z: 23
+        anchors.right: parent.right; anchors.rightMargin: 56
+        anchors.bottom: parent.bottom; anchors.bottomMargin: player.uiVisible ? 236 : 72
+        Behavior on anchors.bottomMargin { NumberAnimation { duration: Theme.motionMs(220); easing.type: Easing.OutCubic } }
+        sourceComponent: Rectangle {
+            visible: player.recognizePopShown
+            width: 540
+            height: recCol.implicitHeight + 36
+            radius: 20
+            color: Qt.rgba(0.065, 0.072, 0.105, 0.95)
+            border.color: Theme.alpha(Theme.accent, 0.50); border.width: 1.5
+            MouseArea { anchors.fill: parent }
+
+            Column {
+                id: recCol
+                x: 20; y: 18
+                width: parent.width - 40
+                spacing: 16
+
+                Row {
+                    width: parent.width
+                    spacing: 16
+                    Rectangle {
+                        width: 108; height: 108; radius: 14; clip: true
+                        color: "#171a26"
+                        border.color: Qt.rgba(1, 1, 1, 0.12)
+                        Glyph {
+                            anchors.centerIn: parent; name: "music"; size: 42; color: Theme.alpha(Theme.accent, 0.55)
+                            visible: recCover.status !== Image.Ready
+                        }
+                        Image {
+                            id: recCover
+                            anchors.fill: parent
+                            source: player.recognizeResult ? String(player.recognizeResult.cover || player.recognizeResult.ytMusicPoster || "") : ""
+                            sourceSize: Qt.size(240, 240)
+                            fillMode: Image.PreserveAspectCrop
+                            asynchronous: true; smooth: true; mipmap: true
+                        }
+                    }
+                    Column {
+                        width: parent.width - 108 - 16
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 5
+                        Row {
+                            spacing: 8
+                            Glyph { name: "audioLines"; size: 15; color: Theme.accent; anchors.verticalCenter: parent.verticalCenter }
+                            Text {
+                                text: "РАСПОЗНАН ТРЕК"
+                                color: Theme.accent; font.family: Theme.font; font.weight: 800; font.pixelSize: 13
+                                font.letterSpacing: 1.2
+                            }
+                        }
+                        Text {
+                            width: parent.width
+                            text: player.recognizeResult ? String(player.recognizeResult.title || "") : ""
+                            color: "#ffffff"; font.family: Theme.font; font.weight: 800; font.pixelSize: 24
+                            maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight
+                        }
+                        Text {
+                            width: parent.width
+                            visible: text !== ""
+                            text: player.recognizeResult ? String(player.recognizeResult.artist || "") : ""
+                            color: Theme.text2; font.family: Theme.font; font.weight: 600; font.pixelSize: 18
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            width: parent.width
+                            visible: text !== ""
+                            text: {
+                                if (!player.recognizeResult) return ""
+                                var p = []
+                                if (player.recognizeResult.album) p.push(player.recognizeResult.album)
+                                if (player.recognizeResult.year) p.push(player.recognizeResult.year)
+                                if (player.recognizeResult.genre) p.push(player.recognizeResult.genre)
+                                return p.join(" · ")
+                            }
+                            color: Theme.text3; font.family: Theme.font; font.weight: 500; font.pixelSize: 14
+                            elide: Text.ElideRight
+                        }
+                    }
+                }
+
+                Row {
+                    width: parent.width
+                    spacing: 10
+                    Repeater {
+                        model: player.recognizeActions
+                        delegate: Rectangle {
+                            required property var modelData
+                            required property int index
+                            readonly property bool primary: modelData.id === "open"
+                            readonly property bool foc: player.recognizeIdx === index
+                            width: primary ? Math.round(parent.width * 0.48)
+                                           : Math.floor((parent.width - Math.round(parent.width * 0.48) - 10 * (player.recognizeActions.length - 1))
+                                                        / Math.max(1, player.recognizeActions.length - 1))
+                            height: 48; radius: 12
+                            color: primary ? Theme.accent : (foc ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08))
+                            border.color: foc ? "#ffffff" : (primary ? "transparent" : Qt.rgba(1, 1, 1, 0.14))
+                            border.width: foc ? 3 : 1
+                            Text {
+                                anchors.centerIn: parent
+                                text: modelData.text
+                                color: primary ? Theme.accentInk : Theme.text1
+                                font.family: Theme.font; font.weight: 700; font.pixelSize: 16
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onEntered: player.recognizeIdx = index
+                                onClicked: { player.recognizeIdx = index; player.runRecognizeAction(modelData.id) }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2831,8 +3494,8 @@ Item {
                 }
                 RotationAnimator on rotation { from: 0; to: 360; duration: 1000; loops: Animation.Infinite; running: player.loadingShown }
             }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: player.opening ? "Ищем источник…" : "Ссылка получена, загружаем видео…"; color: "#f4f6fb"; font.family: Theme.font; font.weight: 700; font.pixelSize: 24 }
-            Text { anchors.horizontalCenter: parent.horizontalCenter; text: player.opening ? "Проверяем доступные копии" : (vlc.bufferingPercent>0 && vlc.bufferingPercent<100 ? "Буфер "+vlc.bufferingPercent+"%" : "Ждём первый кадр"); color: Theme.text3; font.family: Theme.font; font.weight: 500; font.pixelSize: 16 }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: player.gatewayRecovering ? "Шлюз недоступен, переключаемся…" : player.opening ? "Ищем источник…" : "Ссылка получена, загружаем видео…"; color: "#f4f6fb"; font.family: Theme.font; font.weight: 700; font.pixelSize: 24 }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: player.gatewayRecovering ? "Подключаем прямой источник" : player.opening ? "Проверяем доступные копии" : (vlc.bufferingPercent>0 && vlc.bufferingPercent<100 ? "Буфер "+vlc.bufferingPercent+"%" : "Ждём первый кадр"); color: Theme.text3; font.family: Theme.font; font.weight: 500; font.pixelSize: 16 }
         }
     }
 
@@ -2840,12 +3503,12 @@ Item {
     // Not while a retry is being resolved: the status is still the failed attempt's until play().
     Loader {   // built the first time it shows (04.11.2026: not part of every player's open)
         property bool built: false
-        active: built || (vlc.status === "error" && !player.opening && !player.ambient && !player.kv3d)
+        active: built || (vlc.status === "error" && !player.opening && !player.gatewayRecovering && !player.ambient && !player.kv3d)
         onLoaded: Qt.callLater(function () { built = true })
         anchors.fill: parent
         sourceComponent: Rectangle {
             anchors.fill: parent
-            visible: vlc.status === "error" && !player.opening && !player.ambient && !player.kv3d
+            visible: vlc.status === "error" && !player.opening && !player.gatewayRecovering && !player.ambient && !player.kv3d
             color: Qt.rgba(0.031, 0.035, 0.055, 0.88)
             Column {
                 anchors.centerIn: parent
@@ -2922,7 +3585,7 @@ Item {
         Behavior on scale { NumberAnimation { duration: 160 } }
         Row {
             id: skipRow; anchors.centerIn: parent; spacing: 10
-            Glyph { name: player.skipToast !== "" ? "check" : "skipForward"; size: 20; color: "#eef1f7"; anchors.verticalCenter: parent.verticalCenter }
+            Glyph { name: player.skipToast !== "" ? player.toastIcon : "skipForward"; size: 20; color: "#eef1f7"; anchors.verticalCenter: parent.verticalCenter }
             Text {
                 text: player.skipToast !== "" ? player.skipToast
                       : player.introButton
@@ -3144,6 +3807,16 @@ Item {
             Btn { text:"Досмотреть эту серию · PIN";focused:true
                 onClicked:finishPin.open("finishEpisode",{id:entry.id,s:entry.s,e:entry.e,session:player.childSession}) }
             Btn { text:"На главную";onClicked:{player.askToFinish=false;player.back()} }
+        }
+    }
+    MoviePlaylist {
+        id: filmPlaylist
+        anchors.fill: parent; z: 70
+        movies: filmQueue
+        inPlayer: true
+        onVisibleChanged: {
+            if (visible) player.hideUi()
+            else if (player.ready && filmQueue.available) player.wake()
         }
     }
     PinPad {

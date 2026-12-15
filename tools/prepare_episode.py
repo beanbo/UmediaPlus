@@ -228,5 +228,232 @@ def main():
     return 0
 
 
+def _run_recognize(argv):
+    import asyncio
+    import io
+    import json
+    import wave
+
+    saved_proxy = os.environ.get("UMP_SHAZAM_PROXY", "").strip() or None
+    for v in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+        os.environ.pop(v, None)
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    def emit(obj):
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+    try:
+        import numpy as np
+    except ImportError as ex:
+        emit({"ok": False, "error": f"missing numpy ({ex}) — run Enable-Preparation.cmd"})
+        return 3
+    try:
+        from shazamio import Shazam
+    except ImportError as ex:
+        emit({"ok": False, "error": f"shazamio not installed ({ex}) — run Enable-Preparation.cmd"})
+        return 3
+
+    target_rate = 16000
+
+    def pcm_to_wav_bytes(samples_i16):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(target_rate)
+            wf.writeframes(samples_i16.astype("<i2", copy=False).tobytes())
+        return buf.getvalue()
+
+    def extract_pcm(src, pos_ms, ua, referer, audio_track, window_sec):
+        headers = ""
+        if ua:
+            headers += f"User-Agent: {ua}\r\n"
+        if referer:
+            headers += f"Referer: {referer}\r\n"
+        opts = {
+            "reconnect": "1",
+            "reconnect_streamed": "1",
+            "reconnect_delay_max": "3",
+            "rw_timeout": "12000000",
+        }
+        if headers:
+            opts["headers"] = headers
+        ic = open_input(src, opts)
+        try:
+            audio_streams = list(ic.streams.audio)
+            if not audio_streams:
+                raise RuntimeError("В этом файле нет аудиодорожек")
+            idx = audio_track if 0 <= audio_track < len(audio_streams) else 0
+            stream = audio_streams[idx]
+            start_sec = max(0.0, (pos_ms - 9500) / 1000.0) if pos_ms > 5000 else 0.0
+            end_sec = start_sec + max(6.0, window_sec)
+            if start_sec > 0.5:
+                try:
+                    ic.seek(int(start_sec * av.time_base), backward=True, any_frame=False)
+                except Exception:
+                    pass
+            resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=target_rate)
+            flfr_resampler = av.audio.resampler.AudioResampler(format="s16", layout="stereo", rate=target_rate)
+            mono_chunks, flfr_chunks = [], []
+            collected, max_samples, is_surround = 0, int(window_sec * target_rate), False
+            for packet in ic.demux(stream):
+                if packet.dts is None and packet.pts is None:
+                    continue
+                for frame in packet.decode():
+                    t = float(frame.pts * stream.time_base) if (frame.pts is not None and stream.time_base is not None) else None
+                    if t is not None and t + (frame.samples / max(1, frame.sample_rate)) < start_sec - 0.2:
+                        continue
+                    if t is not None and t > end_sec + 1.0:
+                        collected = max_samples
+                        break
+                    ch = frame.layout.nb_channels if frame.layout else 0
+                    if ch >= 5:
+                        is_surround = True
+                        try:
+                            arr = frame.to_ndarray()
+                            if arr.ndim == 2:
+                                pair = arr[:2, :] if arr.shape[0] == ch else arr[:, :2].T
+                                pair_f = pair.astype(np.float32, copy=False)
+                                if np.issubdtype(pair.dtype, np.integer):
+                                    info = np.iinfo(pair.dtype)
+                                    pair_f = pair_f / float(max(abs(info.min), info.max))
+                                stereo_frame = av.AudioFrame.from_ndarray(
+                                    np.ascontiguousarray(pair_f), format="fltp", layout="stereo"
+                                )
+                                stereo_frame.sample_rate = frame.sample_rate
+                                for rf in flfr_resampler.resample(stereo_frame):
+                                    flat = rf.to_ndarray().reshape(-1, 2).astype(np.int32)
+                                    flfr_chunks.append(((flat[:, 0] + flat[:, 1]) // 2).astype(np.int16))
+                        except Exception:
+                            pass
+                    for rf in resampler.resample(frame):
+                        rarr = rf.to_ndarray().reshape(-1)
+                        mono_chunks.append(rarr.astype(np.int16, copy=False))
+                        collected += rarr.size
+                    if collected >= max_samples:
+                        break
+                if collected >= max_samples:
+                    break
+            for rf in resampler.resample(None):
+                rarr = rf.to_ndarray().reshape(-1)
+                if rarr.size:
+                    mono_chunks.append(rarr.astype(np.int16, copy=False))
+            if not mono_chunks:
+                raise RuntimeError("Не удалось извлечь аудиофрагмент")
+            mono = np.concatenate(mono_chunks)[:max_samples]
+            flfr = np.concatenate(flfr_chunks)[:max_samples] if (is_surround and flfr_chunks) else None
+            return mono, flfr, len(audio_streams), idx
+        finally:
+            ic.close()
+
+    def parse_shazam(raw):
+        if not isinstance(raw, dict):
+            return {"ok": True, "found": False}
+        track = raw.get("track")
+        if not isinstance(track, dict) or not track.get("title"):
+            return {"ok": True, "found": False}
+        title = str(track.get("title") or "").strip()
+        artist = str(track.get("subtitle") or "").strip()
+        images = track.get("images") or {}
+        cover = str(images.get("coverarthq") or images.get("coverart") or images.get("background") or "").strip()
+        genre = str((track.get("genres") or {}).get("primary") or "").strip()
+        shazam_url = str(track.get("url") or "").strip()
+        album, year = "", ""
+        for sec in track.get("sections") or []:
+            if not isinstance(sec, dict):
+                continue
+            for meta in sec.get("metadata") or []:
+                if not isinstance(meta, dict):
+                    continue
+                k = str(meta.get("title") or "").strip().lower()
+                v = str(meta.get("text") or "").strip()
+                if not v:
+                    continue
+                if k in ("album", "альбом") and not album:
+                    album = v
+                elif k in ("released", "год выпуска", "релиз", "year") and not year:
+                    year = v
+        return {
+            "ok": True, "found": True, "title": title, "artist": artist, "album": album,
+            "year": year, "genre": genre, "cover": cover, "shazamUrl": shazam_url,
+            "query": f"{artist} {title}".strip() if artist else title,
+        }
+
+    async def match_slices(shazam, mono, flfr, proxy):
+        slice_len = 10 * target_rate
+        candidates = []
+        if mono.size >= 3 * target_rate:
+            candidates.append(mono[:slice_len])
+            if mono.size >= 11 * target_rate:
+                candidates.append(mono[3 * target_rate : 13 * target_rate])
+        if flfr is not None and flfr.size >= 3 * target_rate:
+            candidates.append(flfr[:slice_len])
+        last_err, any_ok = None, False
+        for pcm in candidates:
+            if float(np.max(np.abs(pcm))) < 120.0:
+                continue
+            try:
+                raw = await shazam.recognize(pcm_to_wav_bytes(pcm), proxy=proxy)
+                any_ok = True
+                parsed = parse_shazam(raw)
+                if parsed.get("found"):
+                    return parsed
+            except Exception as ex:
+                last_err = ex
+        if last_err is not None and not any_ok:
+            return {"ok": False, "error": str(last_err)}
+        return {"ok": True, "found": False}
+
+    async def run_async(a):
+        mono, flfr, stream_count, picked_idx = extract_pcm(
+            a.src, a.pos_ms, a.ua, a.referer, a.audio_track, a.window_sec
+        )
+        shazam = Shazam(language="ru-RU", endpoint_country="RU")
+        proxy = a.shazam_proxy or saved_proxy
+        try:
+            res = await match_slices(shazam, mono, flfr, proxy)
+            if res.get("found"):
+                return res
+            if stream_count > 1:
+                alt_idx = 1 if picked_idx == 0 else 0
+                try:
+                    alt_mono, alt_flfr, _, _ = extract_pcm(
+                        a.src, a.pos_ms, a.ua, a.referer, alt_idx, min(a.window_sec, 11.0)
+                    )
+                    res2 = await match_slices(shazam, alt_mono, alt_flfr, proxy)
+                    if res2.get("found"):
+                        return res2
+                except Exception:
+                    pass
+            return res
+        finally:
+            try:
+                await shazam.close()
+            except Exception:
+                pass
+
+    p = argparse.ArgumentParser(description="Recognize song playing at pos-ms in a media stream")
+    p.add_argument("--src", required=True)
+    p.add_argument("--pos-ms", type=int, default=0)
+    p.add_argument("--ua", default="")
+    p.add_argument("--referer", default="")
+    p.add_argument("--audio-track", type=int, default=0)
+    p.add_argument("--window-sec", type=float, default=14.0)
+    p.add_argument("--shazam-proxy", default="")
+    a = p.parse_args(argv)
+    try:
+        result = asyncio.run(run_async(a))
+        emit(result)
+        return 0 if result.get("ok") else 4
+    except Exception as ex:
+        emit({"ok": False, "error": str(ex)})
+        return 3
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--recognize":
+        sys.exit(_run_recognize(sys.argv[2:]))
     sys.exit(main())

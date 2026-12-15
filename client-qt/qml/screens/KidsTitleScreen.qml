@@ -370,8 +370,8 @@ Item {
                             c1: kt.t.g1 !== undefined ? kt.t.g1 : "#7c5cff"
                             angle: 120 + ep.index * 17
                             cropTop: true
-                            posterUrl: ep.modelData.still !== undefined && ep.modelData.still !== "" ? ep.modelData.still
-                                       : (kt.t.poster !== undefined ? kt.t.poster : "")
+                            posterUrl: ep.modelData.still || ""
+                            fallbackUrls: [ep.modelData.poster || "", kt.t.poster || ""]
                         }
                         Rectangle {   // the episode's number, big enough to read before letters
                             x: 14; y: 14; width: 50; height: 50; radius: 25

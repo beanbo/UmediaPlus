@@ -3,10 +3,14 @@
 #include <QString>
 #include <QVariantMap>
 #include <QHash>
+#include <QSet>
+#include <QElapsedTimer>
 #include "sources/UmediaXml.h"
 #include <QSettings>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkRequest>
 #include <QNetworkReply>
 #include <QEventLoop>
@@ -44,7 +48,16 @@ public:
                     if (token.startsWith(QStringLiteral("__now")))
                         return;   // private token of a blocking resolveNow — not a QML request
                     const auto plan = m_tvPlans.take(token);
-                    emit resolvedReady(token, plan.isEmpty() ? result : withTvPlan(result, plan));
+                    QVariantMap out = plan.isEmpty() ? result : withTvPlan(result, plan);
+                    if (m_directFailovers.remove(token)) {
+                        if (out.value(QStringLiteral("browserVerification")).toBool()
+                            && !umpSetting(QStringLiteral("kidsMode"), false).toBool()) {
+                            out.insert(QStringLiteral("httpStatus"), 403);
+                            out.insert(QStringLiteral("allowInAppCheck"), true);
+                            out.insert(QStringLiteral("watchLocalCopy"), true);
+                        }
+                    }
+                    emit resolvedReady(token, out);
                 });
     }
 
@@ -214,6 +227,62 @@ public:
         UmediaDirect::instance()->resolveAsync(ref,season,episode,token);
     }
 
+    // Direct umedia.click resolution bypassing the gateway — used by PlayerScreen when the gateway
+    // drops mid-playback while playing a gateway-hosted copy (cache / prepared / download / local).
+    Q_INVOKABLE void resolveDirectAsync(const QString &ref, int season, int episode, const QString &token) {
+        if (ref.isEmpty()) { emit resolvedReady(token, QVariantMap{}); return; }
+        m_directFailovers.insert(token);
+        UmediaDirect::instance()->resolveAsync(ref, season, episode, token);
+    }
+
+    // True when `url` is hosted on the configured gateway origin (regardless of whether direct mode
+    // has already flipped active, so mid-playback failover still recognises a gateway cache URL).
+    Q_INVOKABLE bool isGatewayUrl(const QString &url) const {
+        const QString base = gatewayBase();
+        if (base.isEmpty() || url.isEmpty()) return false;
+        const QUrl u(url), g(base);
+        if (!u.isValid() || !g.isValid()) return false;
+        const auto portOf = [](const QUrl &x) {
+            return x.port() > 0 ? x.port()
+                                : (x.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) == 0 ? 443 : 80);
+        };
+        return u.scheme().compare(g.scheme(), Qt::CaseInsensitive) == 0
+               && u.host().compare(g.host(), Qt::CaseInsensitive) == 0
+               && portOf(u) == portOf(g);
+    }
+
+    // Lightweight /api/health probe for an active gateway-hosted stream. Emits
+    // gatewayHealthChecked(token, reachable, elapsedMs) so the player can tell a powered-off PC
+    // (5 s timeout or confirmed refusal) apart from a brief process restart before switching source.
+    Q_INVOKABLE void checkGatewayHealth(const QString &token, bool markDownOnFail = false) {
+        const QString base = gatewayBase();
+        if (base.isEmpty()) {
+            QTimer::singleShot(0, this, [this, token] { emit gatewayHealthChecked(token, false, 0); });
+            return;
+        }
+        if (!m_healthNam) {
+            m_healthNam = new QNetworkAccessManager(this);
+            m_healthNam->setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+        }
+        QNetworkRequest req{QUrl(base + QStringLiteral("/api/health"))};
+        applyGatewayAuth(req);
+        req.setTransferTimeout(5000);
+        QElapsedTimer trip;
+        trip.start();
+        QNetworkReply *reply = m_healthNam->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, token, markDownOnFail, trip] {
+            reply->deleteLater();
+            const bool ok = umpReplyReachedGateway(reply);
+            if (ok || markDownOnFail)
+                UmediaDirect::instance()->reportGatewayStatus(ok, !ok && markDownOnFail);
+            emit gatewayHealthChecked(token, ok, int(trip.elapsed()));
+        });
+    }
+
+    Q_INVOKABLE void markGatewayDown() {
+        UmediaDirect::instance()->reportGatewayStatus(false, true);
+    }
+
     // Where the credits begin, asked WHILE the episode plays (PlayerScreen's creditsInfo). The stream
     // reply carries the answer when the gateway already has one; this is the poll for the rest — the
     // analysis of a freshly opened CDN episode finishes well under a minute into playback. Emits
@@ -260,6 +329,7 @@ public:
 signals:
     void resolvedReady(const QString &token, const QVariantMap &result);
     void creditsReady(const QString &token, const QVariantMap &result);
+    void gatewayHealthChecked(const QString &token, bool reachable, int elapsedMs);
 
 public:
     // External audio track (dub) for a dub id; "" means the video's own audio. Kept for the demo
@@ -273,7 +343,9 @@ public:
 
 private:
     QNetworkAccessManager *m_nam = nullptr;   // reused by the async calls
+    QNetworkAccessManager *m_healthNam = nullptr;
     QHash<QString,QVariantMap> m_tvPlans;
+    QSet<QString> m_directFailovers;
 
     static QString checkedTvListing(const QVariantMap &plan, int s, int e) {
         if (s <= 0 || e <= 0 || plan.value("s").toInt() != s || plan.value("e").toInt() != e) return {};
@@ -373,6 +445,8 @@ private:
             if (o.value("fileInfo").isObject()) out.insert("fileInfo",o.value("fileInfo").toObject().toVariantMap());
             out.insert("container", o.value("container").toString());
             out.insert("source", o.value("source").toString());
+            if (!o.value("directRef").toString().isEmpty())
+                out.insert("directRef", o.value("directRef").toString());
             const QJsonObject h = o.value("headers").toObject();
             out.insert("userAgent", h.value("User-Agent").toString());
             out.insert("referer", h.value("Referer").toString());

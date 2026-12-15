@@ -619,7 +619,9 @@ public:
     // The merged season as [{n, name, still}] sorted by n; an empty array when nothing is known.
     json season(const std::string &tc, int s) const {
         std::lock_guard<std::mutex> lk(mu_);
-        return seasonRefLocked(tc, s);
+        json rows = seasonRefLocked(tc, s);
+        for (auto &row : rows) row.erase("fallbackName");
+        return rows;
     }
     bool episode(const std::string &tc, int s, int e, std::string &name, std::string &still) const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -814,29 +816,47 @@ private:
         return (s != entry->end() && s->is_object()) ? &*s : nullptr;
     }
 
-    json seasonLocked(const std::string &tc, int s) const {
-        std::map<int, ump::Tmdb::EpisodeInfo> m;
-        const std::string sk = std::to_string(s);
-        auto absorb = [&](const json *season) {
-            if (!season || !season->is_array()) return;
+    static json mergeSeasons(const json *older, const json *newer) {
+        std::map<int, json> merged;
+        for (const json *season : {older, newer}) {
+            if (!season || !season->is_array()) continue;
             for (const auto &ep : *season) {
                 if (!ep.is_object() || !ep.contains("n") || !ep["n"].is_number_integer()) continue;
-                auto &slot = m[ep["n"].get<int>()];
-                const std::string name = ep.value("name", std::string());
-                const std::string still = ep.value("still", std::string());
-                if (!name.empty() && !ump::Tmdb::isPlaceholderEpisodeName(name)) slot.name = name;
-                if (!still.empty()) slot.still = still;
-                if (auto summary=ep.value("overview",std::string()); !summary.empty()) slot.overview=std::move(summary);
+                const int n = ep["n"].get<int>();
+                auto &row = merged[n];
+                if (row.is_null()) row = {{"n", n}, {"name", ""}, {"still", ""}, {"overview", ""}};
+                for (const char *key : {"name", "fallbackName"}) {
+                    auto value = ep.find(key);
+                    if (value != ep.end() && value->is_string()
+                        && !ump::Tmdb::isPlaceholderEpisodeName(value->get_ref<const std::string &>()))
+                        row[key] = *value;
+                }
+                for (const char *key : {"still", "overview"}) {
+                    auto value = ep.find(key);
+                    if (value != ep.end() && value->is_string() && !value->get_ref<const std::string &>().empty())
+                        row[key] = *value;
+                }
             }
-        };
+        }
+        json arr = json::array();
+        for (auto &[n, row] : merged) arr.push_back(std::move(row));
+        return arr;
+    }
+
+    json seasonLocked(const std::string &tc, int s) const {
+        const std::string sk = std::to_string(s);
         const json seedSeason = seedSeasonLocked(tc, sk);
-        absorb(&seedSeason);
+        const json *cached = nullptr;
         const auto ce = cache_.find(tc);
         if (const json *ss = seasonsIn(ce != cache_.end() ? &*ce : nullptr))
-            if (auto it = ss->find(sk); it != ss->end()) absorb(&*it);   // second = wins where it has something
-        json arr = json::array();
-        for (const auto &[n, v] : m) arr.push_back(json{{"n", n}, {"name", v.name}, {"still", v.still}, {"overview",v.overview}});
-        return arr;
+            if (auto it = ss->find(sk); it != ss->end()) cached = &*it;
+        json rows = mergeSeasons(&seedSeason, cached);
+        for (auto &row : rows) {
+            if (!row.contains("fallbackName")) continue;
+            if (row["name"] == "") row["name"] = row["fallbackName"];
+            else row.erase("fallbackName");
+        }
+        return rows;
     }
 
     int tmdbIdLocked(const std::string &tc) const {
@@ -857,7 +877,7 @@ private:
     static bool hasHoles(const json &arr, int wantMaxEp) {
         int maxN = 0;
         for (const auto &ep : arr) {
-            if (ep.value("name", std::string()).empty() || ep.value("still", std::string()).empty()) return true;
+            if (ep["name"] == "" || ep.contains("fallbackName") || ep["still"] == "") return true;
             maxN = std::max(maxN, ep.value("n", 0));
         }
         return wantMaxEp > maxN;
@@ -875,6 +895,9 @@ private:
                 // about again unless a title page happened to pass its episode count.
                 const json &merged = seasonRefLocked(tc, s);
                 if (!merged.empty() && !hasHoles(merged, wantMaxEp)) return false;
+                const auto fallback = entry->find("fallbackChecked");
+                if ((fallback == entry->end() || !fallback->contains(sk)) && needsFallbackNamesLocked(merged))
+                    return true;   // upgrade a cache written before the English fallback was available
                 return now - (*fe)[sk].get<long long>() > staleForLocked(tc);
             }
             // TMDB (recently) listed fewer seasons than this — do not ask about a season it lacks.
@@ -921,12 +944,47 @@ private:
         const std::string sk = std::to_string(s);
         if (!e.contains("seasons") || !e["seasons"].is_object()) e["seasons"] = json::object();
         if (!e.contains("fetched") || !e["fetched"].is_object()) e["fetched"] = json::object();
-        // An empty answer never wipes episodes fetched earlier (TMDB does not un-air a season; an
-        // empty one is far likelier a hiccup) — the re-check is only stamped.
-        const auto old = e["seasons"].find(sk);
-        const bool keepOld = arr.empty() && old != e["seasons"].end() && old->is_array() && !old->empty();
-        if (!keepOld) e["seasons"][sk] = std::move(arr);
+        // A partial response may omit whole episodes as well as individual names or images.
+        auto &saved = e["seasons"][sk];
+        saved = mergeSeasons(&saved, &arr);
         e["fetched"][sk] = now;
+        dirty_ = true;
+        ++gen_;
+    }
+
+    bool needsFallbackNamesLocked(const json &rows) const {
+        if (o_.language == "en-US") return false;
+        return std::any_of(rows.begin(), rows.end(), [](const json &row) { return row["name"] == ""; });
+    }
+
+    void fillFallbackNames(const std::string &tc, int tmdbId, const std::vector<int> &seasons) {
+        if (seasons.empty()) return;
+        std::vector<ump::Tmdb::SeasonMeta> translated;
+        if (seasons.size() == 1) {
+            auto result = tmdb_->seasonMeta(tmdbId, seasons.front(), "en-US");
+            if (!result) { noteTransient(tc, "English season names"); return; }
+            translated.push_back(std::move(*result));
+        } else {
+            auto result = tmdb_->seriesMeta(tmdbId, seasons, "en-US");
+            if (!result) { noteTransient(tc, "English season names"); return; }
+            translated = std::move(result->seasons);
+        }
+        noteSuccess();
+        std::lock_guard<std::mutex> lk(mu_);
+        auto &entry = entryLocked(tc);
+        for (int s : seasons) {
+            const auto key = std::to_string(s);
+            auto &saved = entry["seasons"][key];
+            json names = json::array();
+            for (const auto &season : translated) {
+                if (season.season != s) continue;
+                for (const auto &ep : season.episodes)
+                    if (!ep.name.empty()) names.push_back({{"n", ep.n}, {"fallbackName", ep.name}});
+                break;
+            }
+            saved = mergeSeasons(&saved, &names);
+            entry["fallbackChecked"][key] = true;
+        }
         dirty_ = true;
         ++gen_;
     }
@@ -985,9 +1043,17 @@ private:
             auto r = tmdb_->seasonMeta(id, j.season, o_.language);
             if (!r) { noteTransient(j.tc, "season"); return Outcome::Transient; }
             noteSuccess();
-            std::lock_guard<std::mutex> lk(mu_);
-            storeSeasonLocked(j.tc, id, j.season, r->episodes, o_.now());
-            if (o_.log) logSeasonLocked(j.tc, j.season);
+            bool needsFallback;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                storeSeasonLocked(j.tc, id, j.season, r->episodes, o_.now());
+                needsFallback = needsFallbackNamesLocked(seasonRefLocked(j.tc, j.season));
+            }
+            if (needsFallback) fillFallbackNames(j.tc, id, {j.season});
+            if (o_.log) {
+                std::lock_guard<std::mutex> lk(mu_);
+                logSeasonLocked(j.tc, j.season);
+            }
             return Outcome::Ok;
         }
         // Whole series: the header first (status + season count), then only the seasons that need
@@ -1039,14 +1105,19 @@ private:
                 return stored ? Outcome::Ok : Outcome::Transient;   // what did arrive is kept
             }
             noteSuccess();
-            std::lock_guard<std::mutex> lk(mu_);
-            const long long now = o_.now();
-            for (int k : chunk) {
-                std::vector<ump::Tmdb::EpisodeInfo> eps;
-                for (const auto &sm : r->seasons) if (sm.season == k) { eps = sm.episodes; break; }
-                storeSeasonLocked(j.tc, id, k, eps, now);   // absent = TMDB has no such season: stored empty
-                ++stored;
+            std::vector<int> needsFallback;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const long long now = o_.now();
+                for (int k : chunk) {
+                    std::vector<ump::Tmdb::EpisodeInfo> eps;
+                    for (const auto &sm : r->seasons) if (sm.season == k) { eps = sm.episodes; break; }
+                    storeSeasonLocked(j.tc, id, k, eps, now);   // absent = TMDB has no such season: stored empty
+                    if (needsFallbackNamesLocked(seasonRefLocked(j.tc, k))) needsFallback.push_back(k);
+                    ++stored;
+                }
             }
+            fillFallbackNames(j.tc, id, needsFallback);
         }
         if (o_.log && stored) {
             std::lock_guard<std::mutex> lk(mu_);

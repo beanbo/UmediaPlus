@@ -106,6 +106,7 @@ public:
     // that comes back is picked up without a restart (the only way out of "auto" direct mode: it
     // does not lapse with the breaker — UmediaDirect::refreshActive).
     Q_INVOKABLE void probe();
+    void reportGatewayStatus(bool reachable, bool immediateDown = false);
 
     // The umedia listing ref for a history entry, or "" when it cannot be recovered.
     //

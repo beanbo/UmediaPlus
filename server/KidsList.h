@@ -81,7 +81,7 @@ inline bool kidsRouteOpen(const std::string &path) {
     for (const char *p : {"/api/catalog", "/api/streams", "/api/streams/local", "/api/umedia/series", "/api/imdb/lookup",
                           "/api/title/resolve", "/api/credits", "/api/intro", "/api/progress", "/api/progress/sessions", "/api/img",
                           "/api/health", "/api/config", "/api/episode-meta", "/api/debug/log",
-                          "/api/weather/month", "/api/parental"})
+                          "/api/weather/month", "/api/parental", "/api/lyrics"})
         if (path == p) return true;
     for (const char *p : {"/api/remote", "/api/profiles", "/api/kids"})
         if (path.rfind(p, 0) == 0) return true;

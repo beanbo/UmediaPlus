@@ -210,6 +210,32 @@ final class UmpLiveAudio {
             } catch (JSONException ignored) { }
         }
 
+        private static final float LIVE_GAIN = 2.0f;     // +6 dB voice boost for GPT-Live playback
+        private static final float LIMIT_KNEE = 0.72f;
+        private static final float LIMIT_CEIL = 0.92f;
+
+        /** Boosts 16-bit LE mono PCM in place with a C1-smooth soft-knee peak limiter (no hard clipping). */
+        private static byte[] boostPcm(byte[] src, int offset, int size) {
+            byte[] dst = new byte[size];
+            final float head = LIMIT_CEIL - LIMIT_KNEE;
+            for (int i = 0; i + 1 < size; i += 2) {
+                int lo = src[offset + i] & 0xff;
+                int hi = src[offset + i + 1];
+                float x = ((short) ((hi << 8) | lo)) / 32768f * LIVE_GAIN;
+                float ax = Math.abs(x);
+                if (ax > LIMIT_KNEE) {
+                    float y = LIMIT_KNEE + head * (float) Math.tanh((ax - LIMIT_KNEE) / head);
+                    x = x < 0f ? -y : y;
+                }
+                int s = Math.round(x * 32767f);
+                if (s > 32767) s = 32767;
+                else if (s < -32768) s = -32768;
+                dst[i] = (byte) (s & 0xff);
+                dst[i + 1] = (byte) ((s >> 8) & 0xff);
+            }
+            return dst;
+        }
+
         @Override public void run() {
             AudioTrack out = null;
             try {
@@ -235,12 +261,13 @@ final class UmpLiveAudio {
                     int offset = 0;
                     while (active && offset < pcm.length) {
                         int size = Math.min(pcm.length - offset, 4 * LEVEL_SAMPLES);  // at most 40 ms per write
-                        int written = out.write(pcm, offset, size, AudioTrack.WRITE_BLOCKING);
+                        byte[] boosted = boostPcm(pcm, offset, size);
+                        int written = out.write(boosted, 0, size, AudioTrack.WRITE_BLOCKING);
                         if (written <= 0) {
                             synchronized (this) { if (active) writeErrors += (pcm.length - offset) / 2; }
                             break;
                         }
-                        wrote(pcm, offset, written);
+                        wrote(boosted, 0, written);
                         offset += written;
                     }
                 }

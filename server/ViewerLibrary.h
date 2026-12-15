@@ -2,10 +2,13 @@
 
 #include "AtomicFile.h"
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <fstream>
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 #include <nlohmann/json.hpp>
 
 namespace umpgw {
@@ -30,6 +33,30 @@ public:
         auto it = data_.find(profile);
         return it != data_.end() && it->is_array() ? *it : Json::array();
     }
+
+    std::vector<std::string> watchlistIds(const std::string &profile) const {
+        std::lock_guard lock(mutex_);
+        std::vector<std::string> out;
+        auto it = data_.find(profile);
+        if (it != data_.end() && it->is_array())
+            for (const auto &v : *it) if (v.is_string()) out.push_back(v.get<std::string>());
+        return out;
+    }
+
+    std::set<std::string> dismissed(const std::string &profile) const {
+        std::lock_guard lock(mutex_);
+        std::set<std::string> out;
+        auto m = data_.find(metaKey);
+        if (m == data_.end() || !m->is_object()) return out;
+        auto p = m->find(profile);
+        if (p == m->end() || !p->is_object()) return out;
+        auto d = p->find("dismissed");
+        if (d != p->end() && d->is_object())
+            for (const auto &[k, v] : d->items()) { (void)v; out.insert(k); }
+        return out;
+    }
+
+    uint64_t revision() const { return revision_.load(std::memory_order_acquire); }
 
     bool eraseProfile(const std::string &profile) {
         std::lock_guard lock(mutex_);
@@ -119,11 +146,13 @@ private:
         if (next == data_) return true;
         if (!ump::writeFileAtomic(path_, next.dump())) return false;
         data_ = std::move(next);
+        revision_.fetch_add(1, std::memory_order_acq_rel);
         return true;
     }
     const std::string path_;
     mutable std::mutex mutex_;
     Json data_ = Json::object();
     bool readable_ = true;
+    std::atomic<uint64_t> revision_{0};
 };
 }

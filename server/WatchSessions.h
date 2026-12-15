@@ -74,6 +74,10 @@ public:
                 r.value("endMs",0LL)>=from && r.value("startMs",0LL)<=to) out.push_back(r);
         return out;
     }
+    long long revision() const {
+        std::lock_guard lock(mutex_);
+        return seq_;
+    }
     bool eraseProfile(const std::string &profile) {
         std::lock_guard lock(mutex_);
         auto before=rows_;

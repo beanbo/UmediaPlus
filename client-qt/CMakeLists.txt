@@ -36,8 +36,8 @@ else()
     set(UMP_DEBUG_TOOLS_INT 0)
 endif()
 # Use the same release version in the manifest and in the native library on every ABI.
-set(UMP_VERSION_CODE "133")
-set(UMP_VERSION_NAME "1.45.5")
+set(UMP_VERSION_CODE "134")
+set(UMP_VERSION_NAME "1.46.0")
 configure_file(config.h.in config.h @ONLY)
 
 qt_add_executable(umediaplus_client
@@ -75,6 +75,7 @@ qt_add_executable(umediaplus_client
     src/D3D11VideoSink.h src/D3D11VideoSink.cpp
     src/ProgressStore.h  src/ProgressStore.cpp
     src/Streams.h
+    src/AudioTools.h
     src/RemoteRelay.h
     src/DebugRelay.h
     # What a UI STALL was blocked on: a watcher thread samples the GUI thread's stack during the stall
@@ -187,6 +188,8 @@ qt_add_qml_module(umediaplus_client
         qml/screens/KidsSettingsScreen.qml
         qml/screens/HomeScreen.qml
         qml/screens/TitleScreen.qml
+        qml/screens/MovieCollection.qml
+        qml/screens/MoviePlaylist.qml
         qml/screens/PlayerScreen.qml
         qml/screens/MusicPlayerScreen.qml
         qml/screens/MusicAlbumScreen.qml

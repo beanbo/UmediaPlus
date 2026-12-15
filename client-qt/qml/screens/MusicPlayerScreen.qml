@@ -688,6 +688,8 @@ Item {
         else player.rollShuffle()
         player.saveQueueState()
         player.publishNowPlaying()
+        player.resetLyricsForTrack()
+        if (player.lyricsOpen) player.loadLyrics(false)
         // The prefetched stream: done → play it now; still in flight → its answer IS this open.
         if (player.preUsable(k)) {
             var info = player.pre.info
@@ -748,7 +750,133 @@ Item {
             sub = (sub !== "" ? sub + " · " : "") + player.about.title
         vlc.setNowPlaying(player.trackTitle, sub)
     }
-    onTrackTitleChanged: if (player.ready) player.publishNowPlaying()
+    // ---- synchronized lyrics (LRCLIB via gateway /api/lyrics) ------------------------------------
+    readonly property bool canLyrics: !player.spoken && AudioTools.available
+    property bool lyricsOpen: false
+    property string lyricsStatus: ""          // "" | "loading" | "ready" | "empty" | "instrumental" | "error"
+    property string lyricsError: ""
+    property bool lyricsSynced: false
+    property var lyricsLines: []              // [{ms, text}, ...]
+    property string _lyricsKey: ""
+    property int _lyricsReqSeq: 0
+    property var _lyricsCache: ({})           // key -> {status, synced, lines, error}
+    property bool _lyricsDurRetried: false
+    readonly property int activeLyricIdx: {
+        if (!lyricsOpen || !lyricsSynced || lyricsLines.length === 0) return -1
+        var pos = vlc.positionMs + 250        // slight lead so the line highlights right as the vocal enters
+        var lo = 0, hi = lyricsLines.length - 1, ans = -1
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1
+            if (lyricsLines[mid].ms <= pos) { ans = mid; lo = mid + 1 }
+            else hi = mid - 1
+        }
+        return ans
+    }
+    function lyricsTrackKey() {
+        return player.sid + "|" + player.trackNo + "|" + player.trackTitle
+    }
+    function lyricsArtistQuery() {
+        if (player.trackArtist !== "") return player.trackArtist
+        if (player.about.artist !== "") return player.about.artist
+        if (player.about.kind !== "playlist" && player.about.kind !== "radio" && player.line2 !== player.trackTitle)
+            return player.line2
+        return ""
+    }
+    function lyricsAlbumQuery() {
+        return player.about.kind === "album" ? player.about.title : ""
+    }
+    function lyricsDurationSec() {
+        if (vlc.durationMs > 0) return Math.round(vlc.durationMs / 1000)
+        if (player.trackIdx >= 0 && player.tracks[player.trackIdx].durSec > 0)
+            return Math.round(player.tracks[player.trackIdx].durSec)
+        return 0
+    }
+    function resetLyricsForTrack() {
+        var k = player.lyricsTrackKey()
+        if (k === player._lyricsKey) return
+        player._lyricsKey = k
+        player._lyricsDurRetried = false
+        var cached = player._lyricsCache[k]
+        if (cached) {
+            player.lyricsStatus = cached.status
+            player.lyricsSynced = cached.synced
+            player.lyricsLines = cached.lines
+            player.lyricsError = cached.error || ""
+        } else {
+            player.lyricsStatus = ""
+            player.lyricsSynced = false
+            player.lyricsLines = []
+            player.lyricsError = ""
+        }
+    }
+    function loadLyrics(force) {
+        if (!player.canLyrics) return
+        var k = player.lyricsTrackKey()
+        player._lyricsKey = k
+        if (!force && player._lyricsCache[k]) {
+            var c = player._lyricsCache[k]
+            player.lyricsStatus = c.status
+            player.lyricsSynced = c.synced
+            player.lyricsLines = c.lines
+            player.lyricsError = c.error || ""
+            return
+        }
+        if (!force && player.lyricsStatus === "loading") return
+        var title = player.trackTitle
+        if (title === "" || /^Трек \d+$/.test(title)) {
+            player.lyricsStatus = "empty"
+            player.lyricsLines = []
+            player.lyricsSynced = false
+            return
+        }
+        var seq = ++player._lyricsReqSeq
+        player.lyricsStatus = "loading"
+        player.lyricsError = ""
+        AudioTools.fetchLyrics(title, player.lyricsArtistQuery(), player.lyricsAlbumQuery(), player.lyricsDurationSec(),
+                               function (ok, data, error) {
+            if (seq !== player._lyricsReqSeq || k !== player.lyricsTrackKey()) return
+            var entry = { status: "empty", synced: false, lines: [], error: "" }
+            if (!ok || !data) {
+                entry.status = "error"
+                entry.error = error || "Не удалось загрузить текст"
+            } else if (data.instrumental === true) {
+                entry.status = "instrumental"
+            } else if (data.found === true && data.lines && data.lines.length > 0) {
+                entry.status = "ready"
+                entry.synced = data.synced === true
+                entry.lines = data.lines
+            } else {
+                entry.status = "empty"
+            }
+            if (entry.status !== "error") {
+                var cache = Object.assign({}, player._lyricsCache)
+                cache[k] = entry
+                player._lyricsCache = cache
+            }
+            player.lyricsStatus = entry.status
+            player.lyricsSynced = entry.synced
+            player.lyricsLines = entry.lines
+            player.lyricsError = entry.error
+            DebugRelay.mark("lyrics " + k + ": " + entry.status + (entry.synced ? " synced(" + entry.lines.length + ")" : ""))
+        })
+    }
+    function toggleLyrics(dir) {
+        if (!player.canLyrics) { player.toast("Текст недоступен для этого источника"); return false }
+        var want = (dir === undefined || dir === 0) ? !player.lyricsOpen : (dir > 0)
+        if (want && player.queueOpen) player.queueOpen = false
+        player.lyricsOpen = want
+        if (want) {
+            player.resetLyricsForTrack()
+            player.loadLyrics(false)
+        }
+        return want
+    }
+    onTrackTitleChanged: {
+        if (player.ready) {
+            player.publishNowPlaying()
+            if (player.lyricsOpen) { player.resetLyricsForTrack(); player.loadLyrics(false) }
+        }
+    }
     onLine2Changed: if (player.ready) player.publishNowPlaying()
     // The phone remote's now-playing card (through the gateway).
     function pushNowPlaying() {
@@ -828,6 +956,15 @@ Item {
             r.frac = vlc.positionMs / vlc.durationMs
             return r
         }
+        if (cmd === "lyrics") {
+            if (!player.canLyrics) {
+                r.ok = false
+                r.label = player.spoken ? "Для подкастов и аудиокниг текста нет" : "Тексты песен работают через шлюз"
+                return r
+            }
+            r.on = player.toggleLyrics(dir || 0)
+            return r
+        }
         return { handled: false }                          // subtitles, the dub, the speed: the video player's
     }
     function isOkKey(k)   { return k === Qt.Key_Return || k === Qt.Key_Enter || k === Qt.Key_Select }
@@ -860,6 +997,7 @@ Item {
         if (player.hasNext) tr.push({ k: "next" })
         if (player.canShuffle) tr.push({ k: "shuffle" })
         tr.push({ k: "repeat" })
+        if (player.canLyrics) tr.push({ k: "lyrics" })
         if (player.canClip) tr.push({ k: "clip" })
         if (player.tracks.length > 1) tr.push({ k: "queue" })
         return [top, [{ k: "seek" }], tr]
@@ -907,6 +1045,7 @@ Item {
         else if (k === "ff") player.jumpNow(30000)
         else if (k === "shuffle") player.toggleShuffle()
         else if (k === "repeat") player.cycleRepeat()
+        else if (k === "lyrics") player.toggleLyrics(0)
         else if (k === "queue") player.openQueue()
         else if (k === "clip") player.toClip()
     }
@@ -985,7 +1124,16 @@ Item {
             if (player.isOkKey(key))   { player.commitScrub(); return true }
             if (player.isBackKey(key)) { player.cancelScrub(); return true }
         }
-        if (player.isBackKey(key)) { player.back(); return true }
+        if (key === Qt.Key_L && player.canLyrics) { player.toggleLyrics(0); return true }
+        if (player.lyricsOpen && !player.lyricsSynced && (key === Qt.Key_PageDown || key === Qt.Key_PageUp)) {
+            var delta = (key === Qt.Key_PageDown ? 1 : -1) * Math.round(lyricsList.height * 0.65)
+            lyricsList.contentY = Math.max(0, Math.min(Math.max(0, lyricsList.contentHeight - lyricsList.height), lyricsList.contentY + delta))
+            return true
+        }
+        if (player.isBackKey(key)) {
+            if (player.lyricsOpen) { player.lyricsOpen = false; return true }
+            player.back(); return true
+        }
         // While the controls have faded, the first press only brings them back.
         if (!wasVisible && player.isNavKey(key)) return true
         var cur = player.cellAt(dpad.r, dpad.c)
@@ -1052,6 +1200,7 @@ Item {
         else if (name === "seek") vlc.seek(parseInt(arg))
         else if (name === "end") vlc.seek(Math.max(0, vlc.durationMs - (parseInt(arg) || 4000)))   // run into the end
         else if (name === "queue") player.openQueue()
+        else if (name === "lyrics") player.toggleLyrics(0)
         else if (name === "shuffle") player.toggleShuffle()
         else if (name === "repeat") player.cycleRepeat()
         else if (name === "hide") player.uiVisible = false
@@ -1111,6 +1260,10 @@ Item {
     Connections {
         target: vlc
         function onDurationMsChanged() {
+            if (player.lyricsOpen && player.lyricsStatus === "empty" && !player._lyricsDurRetried && vlc.durationMs > 0) {
+                player._lyricsDurRetried = true
+                player.loadLyrics(true)
+            }
             if (player.resumed || vlc.durationMs <= 0) return
             player.resumed = true
             var d = vlc.durationMs, r = player.resumeMs
@@ -1349,10 +1502,11 @@ Item {
         // ---- the cover ----
         Item {
             id: coverBox
-            readonly property int r: 28
-            width: 620; height: 620
-            x: 150
-            y: Math.round((parent.height - height) / 2) + 18
+            readonly property int r: player.lyricsOpen ? 22 : 28
+            width: player.lyricsOpen ? 390 : 620
+            height: width
+            x: player.lyricsOpen ? 76 : 150
+            y: player.lyricsOpen ? 128 : Math.round((parent.height - height) / 2) + 18
             // Soft shadow from stacked translucent rounded rects (no blur effect in the build) — rendered once
             // into a half-size texture: eight 700 px blends on every frame were part of the D-pad lag.
             Item {
@@ -1448,12 +1602,14 @@ Item {
         // ---- the track, the progress, the transport ----
         Column {
             id: info
-            x: coverBox.x + coverBox.width + 104
-            width: parent.width - x - 150
-            anchors.verticalCenter: coverBox.verticalCenter
+            x: player.lyricsOpen ? 76 : (coverBox.x + coverBox.width + 104)
+            width: player.lyricsOpen ? 520 : (parent.width - x - 150)
+            y: player.lyricsOpen ? (coverBox.y + coverBox.height + 26)
+                                 : Math.round(coverBox.y + (coverBox.height - height) / 2)
             spacing: 0
 
             Row {
+                visible: !player.lyricsOpen
                 spacing: 14
                 Rectangle {
                     height: 32; width: kindTxt.implicitWidth + 26; radius: 16
@@ -1473,36 +1629,36 @@ Item {
                     color: Theme.text3; font.family: Theme.font; font.weight: 600; font.pixelSize: 18
                 }
             }
-            Item { width: 1; height: 24 }
+            Item { width: 1; height: player.lyricsOpen ? 0 : 24 }
             Text {
                 width: parent.width
                 text: player.trackTitle
                 color: "#ffffff"
-                font.family: Theme.font; font.weight: 800; font.pixelSize: 62
+                font.family: Theme.font; font.weight: 800; font.pixelSize: player.lyricsOpen ? 34 : 62
                 // Manrope's own line box is ~1.37 em — far too airy for a two-line headline.
                 lineHeightMode: Text.FixedHeight
-                lineHeight: 70
+                lineHeight: player.lyricsOpen ? 40 : 70
                 wrapMode: Text.Wrap
                 maximumLineCount: 2
                 elide: Text.ElideRight
             }
-            Item { width: 1; height: 14 }
+            Item { width: 1; height: player.lyricsOpen ? 8 : 14 }
             Text {
                 width: parent.width
                 visible: text !== ""
                 text: player.line2
-                color: Theme.text2; font.family: Theme.font; font.weight: 600; font.pixelSize: 30
+                color: Theme.text2; font.family: Theme.font; font.weight: 600; font.pixelSize: player.lyricsOpen ? 21 : 30
                 elide: Text.ElideRight
             }
-            Item { width: 1; height: player.line3 !== "" ? 8 : 0 }
+            Item { width: 1; height: (!player.lyricsOpen && player.line3 !== "") ? 8 : 0 }
             Text {
                 width: parent.width
-                visible: text !== ""
+                visible: !player.lyricsOpen && text !== ""
                 text: player.line3
                 color: Theme.text3; font.family: Theme.font; font.weight: 500; font.pixelSize: 21
                 elide: Text.ElideRight
             }
-            Item { width: 1; height: 58 }
+            Item { width: 1; height: player.lyricsOpen ? 24 : 58 }
 
             // progress: focusable as its own line; ←/→ propose a position, OK applies it
             Item {
@@ -1590,23 +1746,23 @@ Item {
                     font.features: { "tnum": 1 }
                 }
             }
-            Item { width: 1; height: 34 }
+            Item { width: 1; height: player.lyricsOpen ? 18 : 34 }
 
             // transport. Faded, never hidden: a Column keeps no room for an invisible child, so hiding
             // it re-centred the whole column — title and bar jumped every time the chrome faded.
             Item {
                 width: parent.width
-                height: 112
+                height: player.lyricsOpen ? 86 : 112
                 opacity: player.uiVisible ? 1 : 0
                 Behavior on opacity { NumberAnimation { duration: 280 } }
                 Row {
                     id: transport
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 24
+                    spacing: player.lyricsOpen ? 10 : 18
                     RoundBtn {
                         anchors.verticalCenter: parent.verticalCenter
-                        icon: "trackPrev"; size: 78; iconScale: 0.36
+                        icon: "trackPrev"; size: player.lyricsOpen ? 56 : 76; iconScale: 0.36
                         focused: player.isFoc("prev")
                         onHovered: player.hoverOn("prev")
                         onClicked: { player.focusOn("prev"); player.goPrev(false) }
@@ -1622,14 +1778,14 @@ Item {
                     Item {
                         id: playBtn
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 108; height: 108
+                        width: player.lyricsOpen ? 74 : 106; height: width
                         readonly property bool foc: player.isFoc("play")
                         scale: foc ? 1.07 : 1.0
                         Behavior on scale { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
                         // Focus is the white ring OUTSIDE the disc; the accent disc itself is "the" button.
                         Rectangle {
                             anchors.centerIn: parent
-                            width: parent.width + 16; height: width; radius: width / 2
+                            width: parent.width + 14; height: width; radius: width / 2
                             color: "transparent"
                             border.color: "#ffffff"; border.width: 3
                             visible: playBtn.foc
@@ -1638,21 +1794,21 @@ Item {
                         Glyph {
                             visible: !player.busyShown
                             anchors.centerIn: parent
-                            anchors.horizontalCenterOffset: vlc.playing ? 0 : 3
+                            anchors.horizontalCenterOffset: vlc.playing ? 0 : 2
                             name: vlc.playing ? "pause" : "play"
-                            size: 44
+                            size: player.lyricsOpen ? 30 : 44
                             color: Theme.accentInk
                         }
                         Shape {
                             id: spinner
                             visible: player.busyShown
                             anchors.centerIn: parent
-                            width: 52; height: 52
+                            width: player.lyricsOpen ? 38 : 52; height: width
                             preferredRendererType: Shape.CurveRenderer
                             ShapePath {
                                 strokeColor: Theme.accentInk; strokeWidth: 5; fillColor: "transparent"
                                 capStyle: ShapePath.RoundCap
-                                PathAngleArc { centerX: 26; centerY: 26; radiusX: 21; radiusY: 21; startAngle: -90; sweepAngle: 250 }
+                                PathAngleArc { centerX: spinner.width / 2; centerY: spinner.height / 2; radiusX: spinner.width * 0.4; radiusY: spinner.height * 0.4; startAngle: -90; sweepAngle: 250 }
                             }
                             RotationAnimator on rotation {
                                 from: 0; to: 360; duration: 900; loops: Animation.Infinite
@@ -1677,7 +1833,7 @@ Item {
                     }
                     RoundBtn {
                         anchors.verticalCenter: parent.verticalCenter
-                        icon: "trackNext"; size: 78; iconScale: 0.36
+                        icon: "trackNext"; size: player.lyricsOpen ? 56 : 76; iconScale: 0.36
                         dim: !player.hasNext
                         focused: player.isFoc("next")
                         onHovered: if (player.hasNext) player.hoverOn("next")
@@ -1687,10 +1843,11 @@ Item {
                 Row {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    spacing: 14
+                    spacing: player.lyricsOpen ? 8 : 10
                     ToggleBtn {
                         visible: player.canShuffle
                         anchors.verticalCenter: parent.verticalCenter
+                        btnSize: player.lyricsOpen ? 50 : 60
                         icon: "shuffle"
                         active: player.shuffle
                         focused: player.isFoc("shuffle")
@@ -1699,6 +1856,7 @@ Item {
                     }
                     ToggleBtn {
                         anchors.verticalCenter: parent.verticalCenter
+                        btnSize: player.lyricsOpen ? 50 : 60
                         icon: player.repeatMode === "one" ? "repeatOne" : "repeat"
                         badge: player.repeatMode === "one" ? "1" : ""
                         active: player.repeatMode !== "off"
@@ -1706,12 +1864,23 @@ Item {
                         onHovered: player.hoverOn("repeat")
                         onClicked: { player.focusOn("repeat"); player.cycleRepeat() }
                     }
+                    ToggleBtn {
+                        visible: player.canLyrics
+                        anchors.verticalCenter: parent.verticalCenter
+                        btnSize: player.lyricsOpen ? 50 : 60
+                        icon: "lyrics"
+                        active: player.lyricsOpen
+                        focused: player.isFoc("lyrics")
+                        onHovered: player.hoverOn("lyrics")
+                        onClicked: { player.focusOn("lyrics"); player.toggleLyrics(0) }
+                    }
                     PillBtn {
                         visible: player.canClip
                         anchors.verticalCenter: parent.verticalCenter
+                        compact: player.lyricsOpen
                         icon: "video"
                         label: "Клип"
-                        sub: player.swapping ? "Ищем…" : "Смотреть видео"
+                        sub: player.swapping ? "Ищем…" : "Видео"
                         focused: player.isFoc("clip")
                         onHovered: player.hoverOn("clip")
                         onClicked: { player.focusOn("clip"); player.toClip() }
@@ -1719,6 +1888,7 @@ Item {
                     PillBtn {
                         visible: player.tracks.length > 1
                         anchors.verticalCenter: parent.verticalCenter
+                        compact: player.lyricsOpen
                         icon: "listMusic"
                         label: "Очередь"
                         sub: player.tracks.length + " " + player.tracksWord(player.tracks.length)
@@ -1729,7 +1899,7 @@ Item {
                     }
                 }
             }
-            Item { width: 1; height: 30 }
+            Item { width: 1; height: player.lyricsOpen ? 16 : 30 }
             // what comes next, or that the list is over
             Row {
                 spacing: 14
@@ -1804,6 +1974,198 @@ Item {
             anchors.fill: parent
             visible: !player.uiVisible
             onClicked: player.wake()
+        }
+
+        // ---- synchronized karaoke lyrics panel (Apple Music Sing-style right pane) ----
+        Item {
+            id: lyricsPanel
+            x: 652
+            y: 112
+            width: parent.width - x - 76
+            height: parent.height - y - 52
+            opacity: player.lyricsOpen ? 1 : 0
+            visible: opacity > 0.01
+            Behavior on opacity { NumberAnimation { duration: Theme.motionMs(240) } }
+
+            // Subtle header pill (fades in ambient mode so only the glowing lyrics stay on screen).
+            Row {
+                id: lyricsHead
+                spacing: 12
+                opacity: player.uiVisible ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: Theme.motionMs(260) } }
+                Rectangle {
+                    height: 30; width: lyricsBadgeTxt.implicitWidth + 24; radius: 15
+                    color: player.lyricsSynced ? Theme.alpha(Theme.accent, 0.18) : Qt.rgba(1, 1, 1, 0.08)
+                    border.color: player.lyricsSynced ? Theme.alpha(Theme.accent, 0.45) : Qt.rgba(1, 1, 1, 0.14)
+                    Text {
+                        id: lyricsBadgeTxt
+                        anchors.centerIn: parent
+                        text: player.lyricsSynced ? "КАРАОКЕ · СИНХРОННЫЙ ТЕКСТ" : "ТЕКСТ ПЕСНИ"
+                        color: player.lyricsSynced ? Theme.accent : Theme.text2
+                        font.family: Theme.font; font.weight: 800; font.pixelSize: 13
+                        font.letterSpacing: 1.3
+                    }
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: player.lyricsStatus === "ready" && player.lyricsSynced && Qt.platform.os !== "android"
+                    text: "Клик по строке — перейти"
+                    color: Theme.text3; font.family: Theme.font; font.weight: 600; font.pixelSize: 14
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: player.lyricsStatus === "ready" && !player.lyricsSynced
+                    text: "PgUp / PgDn — прокрутка"
+                    color: Theme.text3; font.family: Theme.font; font.weight: 600; font.pixelSize: 14
+                }
+            }
+
+            // Loading / instrumental / empty / error placeholder states.
+            Column {
+                anchors.centerIn: parent
+                spacing: 16
+                visible: player.lyricsStatus !== "ready"
+                Glyph {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    name: player.lyricsStatus === "error" ? "alert" : "lyrics"
+                    size: 64
+                    color: player.lyricsStatus === "error" ? Theme.error : Theme.alpha("#ffffff", 0.35)
+                }
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: player.lyricsStatus === "loading" ? "Ищем текст песни…"
+                        : player.lyricsStatus === "instrumental" ? "Инструментальная композиция"
+                        : player.lyricsStatus === "error" ? (player.lyricsError || "Не удалось загрузить текст")
+                        : "Текст для этого трека не найден"
+                    color: Theme.text2; font.family: Theme.font; font.weight: 700; font.pixelSize: 28
+                }
+                Text {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: player.lyricsStatus === "error"
+                    text: "Нажмите, чтобы повторить"
+                    color: Theme.accent; font.family: Theme.font; font.weight: 700; font.pixelSize: 18
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: player.loadLyrics(true)
+                    }
+                }
+            }
+
+            // Intro breathing dots before the first lyric enters (font-independent, Apple Music Sing style).
+            Row {
+                visible: player.lyricsStatus === "ready" && player.lyricsSynced
+                         && player.activeLyricIdx < 0 && player.lyricsLines.length > 0
+                         && player.lyricsLines[0].ms > 2500
+                x: 24; y: 128
+                spacing: 14
+                Repeater {
+                    model: 3
+                    Rectangle {
+                        required property int index
+                        width: 14; height: 14; radius: 7
+                        color: Theme.accent
+                        opacity: 0.40 + 0.60 * Math.max(0, Math.sin(vlc.positionMs / 360 - index * 0.85))
+                    }
+                }
+            }
+
+            ListView {
+                id: lyricsList
+                anchors.top: lyricsHead.bottom; anchors.topMargin: 18
+                anchors.left: parent.left; anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                visible: player.lyricsStatus === "ready" && player.lyricsLines.length > 0
+                clip: true
+                spacing: player.lyricsSynced ? 22 : 16
+                model: player.lyricsLines
+                boundsBehavior: Flickable.StopAtBounds
+                currentIndex: player.lyricsSynced ? Math.max(0, player.activeLyricIdx) : 0
+                highlightRangeMode: player.lyricsSynced ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
+                preferredHighlightBegin: Math.round(height * 0.32)
+                preferredHighlightEnd: Math.round(height * 0.44)
+                highlightMoveDuration: Theme.motionMs(360)
+                header: Item { width: 1; height: player.lyricsSynced ? Math.round(lyricsList.height * 0.30) : 16 }
+                footer: Item { width: 1; height: player.lyricsSynced ? Math.round(lyricsList.height * 0.45) : 64 }
+
+                delegate: Item {
+                    id: lRow
+                    required property var modelData
+                    required property int index
+                    readonly property bool isCur: player.lyricsSynced && index === player.activeLyricIdx
+                    readonly property bool isPast: player.lyricsSynced && player.activeLyricIdx >= 0 && index < player.activeLyricIdx
+                    readonly property int dist: player.lyricsSynced && player.activeLyricIdx >= 0
+                                                ? Math.abs(index - player.activeLyricIdx) : index
+                    readonly property bool isBreak: String(modelData.text || "") === ""
+                    width: lyricsList.width
+                    height: isBreak ? 42 : Math.max(48, lyricTxt.implicitHeight + (isCur ? 18 : 8))
+
+                    Rectangle {
+                        visible: lRow.isCur && !lRow.isBreak
+                        x: 0; width: 6; radius: 3
+                        anchors.top: lyricTxt.top; anchors.bottom: lyricTxt.bottom
+                        anchors.topMargin: 6; anchors.bottomMargin: 6
+                        color: Theme.accent
+                    }
+
+                    Row {
+                        visible: lRow.isBreak
+                        x: 24
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 12
+                        opacity: !player.lyricsSynced ? 0.50
+                                 : lRow.isCur ? 1.0
+                                 : lRow.isPast ? (lRow.dist === 1 ? 0.30 : 0.16)
+                                 : (lRow.dist === 1 ? 0.55 : 0.28)
+                        Behavior on opacity { NumberAnimation { duration: Theme.motionMs(240) } }
+                        Repeater {
+                            model: 3
+                            Rectangle {
+                                required property int index
+                                width: lRow.isCur ? 13 : 9; height: width; radius: width / 2
+                                color: Theme.accent
+                                opacity: lRow.isCur
+                                         ? (0.40 + 0.60 * Math.max(0, Math.sin(vlc.positionMs / 360 - index * 0.85)))
+                                         : 0.75
+                            }
+                        }
+                    }
+
+                    Text {
+                        id: lyricTxt
+                        visible: !lRow.isBreak
+                        x: 24
+                        width: parent.width - 40
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: String(lRow.modelData.text || "")
+                        wrapMode: Text.WordWrap
+                        font.family: Theme.font
+                        font.pixelSize: !player.lyricsSynced ? 30
+                                        : lRow.isCur ? 44
+                                        : lRow.dist === 1 ? 34
+                                        : 30
+                        font.weight: (!player.lyricsSynced || lRow.isCur) ? 800
+                                     : lRow.dist === 1 ? 700 : 600
+                        lineHeight: 1.18
+                        color: lRow.isCur ? "#ffffff" : Theme.text1
+                        opacity: !player.lyricsSynced ? 0.86
+                                 : lRow.isCur ? 1.0
+                                 : lRow.isPast ? (lRow.dist === 1 ? 0.30 : lRow.dist === 2 ? 0.20 : 0.13)
+                                 : (lRow.dist === 1 ? 0.58 : lRow.dist === 2 ? 0.36 : 0.20)
+                        Behavior on opacity { NumberAnimation { duration: Theme.motionMs(240) } }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: player.lyricsSynced && lRow.modelData.ms >= 0
+                        cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                        onClicked: {
+                            player.wake()
+                            if (lRow.modelData.ms >= 0) vlc.seek(lRow.modelData.ms)
+                        }
+                    }
+                }
+            }
         }
 
         // ---- the queue ----
@@ -2105,11 +2467,12 @@ Item {
         id: tb
         property string icon: ""
         property string badge: ""                 // «1» for repeat-one: the glyph's own tick is too small at TV size
+        property int btnSize: 64
         property bool active: false
         property bool focused: false
         signal clicked()
         signal hovered()
-        width: 64; height: 64
+        width: btnSize; height: btnSize
         scale: focused ? 1.1 : 1.0
         Behavior on scale { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         Rectangle {
@@ -2119,7 +2482,7 @@ Item {
             border.color: tb.focused ? "#ffffff" : (tb.active ? Theme.alpha(Theme.accent, 0.55) : Qt.rgba(1, 1, 1, 0.12))
             border.width: tb.focused ? 3 : 1
         }
-        Glyph { anchors.centerIn: parent; name: tb.icon; size: 26; color: tb.active ? Theme.accent : Theme.text2 }
+        Glyph { anchors.centerIn: parent; name: tb.icon; size: Math.round(tb.btnSize * 0.42); color: tb.active ? Theme.accent : Theme.text2 }
         Rectangle {
             visible: tb.badge !== ""
             width: 22; height: 22; radius: 11
@@ -2145,11 +2508,12 @@ Item {
         property string icon: ""
         property string label: ""
         property string sub: ""
+        property bool compact: false
         property bool active: false
         property bool focused: false
         signal clicked()
         signal hovered()
-        width: pbRow.implicitWidth + 44; height: 64
+        width: compact ? 50 : (pbRow.implicitWidth + 36); height: compact ? 50 : 60
         scale: focused ? 1.07 : 1.0
         Behavior on scale { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         Rectangle {
@@ -2162,9 +2526,10 @@ Item {
         Row {
             id: pbRow
             anchors.centerIn: parent
-            spacing: 12
-            Glyph { name: pb.icon; size: 24; color: pb.active ? Theme.accent : Theme.text1; anchors.verticalCenter: parent.verticalCenter }
+            spacing: pb.compact ? 0 : 10
+            Glyph { name: pb.icon; size: pb.compact ? 22 : 24; color: pb.active ? Theme.accent : Theme.text1; anchors.verticalCenter: parent.verticalCenter }
             Column {
+                visible: !pb.compact
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 1
                 Text { text: pb.label; color: Theme.text1; font.family: Theme.font; font.weight: 700; font.pixelSize: 16 }

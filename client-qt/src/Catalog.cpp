@@ -27,6 +27,7 @@
 #include "GatewayAuth.h"
 #include "KidsMode.h"
 #include "SearchCore.h"
+#include "Tmdb.h"
 #include "UmediaDirect.h"
 #include "QtHttpClient.h"
 #include "sources/UmediaAdapter.h"
@@ -46,6 +47,31 @@
 
 // The search normalizer lives in SearchCore now (SearchCore::normForSearch — unchanged), shared by
 // the search index, SearchController and SearchHistory.
+
+namespace {
+QVariantList fillMissingEpisodeMetadata(QVariantList episodes, const QVariantList &previous)
+{
+    if (episodes.isEmpty() || previous.isEmpty()) return episodes;
+    QHash<int, QVariantMap> byNumber;
+    for (const auto &value : previous) {
+        const auto row = value.toMap();
+        if (row.contains("n")) byNumber.insert(row.value("n").toInt(), row);
+    }
+    for (auto &value : episodes) {
+        auto row = value.toMap();
+        if (!row.contains("n")) continue;
+        const auto known = byNumber.constFind(row.value("n").toInt());
+        if (known == byNumber.cend()) continue;
+        const auto still = known->value("still").toString();
+        if (!still.isEmpty() && row.value("still").toString().isEmpty()) row.insert("still", still);
+        const auto name = known->value("title").toString();
+        if (!Tmdb::isPlaceholderEpisodeName(name) && Tmdb::isPlaceholderEpisodeName(row.value("title").toString()))
+            row.insert("title", name);
+        value = row;
+    }
+    return episodes;
+}
+}
 
 Catalog::Catalog(QObject *parent) : QObject(parent)
 {
@@ -455,11 +481,34 @@ void Catalog::setPlayerOnScreen(bool on)
     }
 }
 
-void Catalog::requestResolve(const QString &id)
+QString Catalog::movieIdFor(const QString &imdbId) const
+{
+    // Preserve a local library's id, offers and progress if this is already a playable movie.
+    if (imdbId.isEmpty() || KidsMode::activeNow()) return {};
+    const QString canonical = QStringLiteral("imdb_") + imdbId;
+    const auto playable = [](const QVariantMap &t) {
+        return t.value("type") == QStringLiteral("movie") && t.value("available", true).toBool();
+    };
+    if (playable(title(canonical))) return canonical;
+    const auto titles = titlesMap();
+    const auto aliases = m_root.value("imdbIds").toMap();
+    for (auto it = titles.cbegin(); it != titles.cend(); ++it) {
+        QString tc = it.value().toMap().value("imdbId").toString();
+        if (tc.isEmpty()) tc = aliases.value(it.key()).toString();
+        if (tc == imdbId && playable(title(it.key())))
+            return it.key();
+    }
+    return canonical;
+}
+
+void Catalog::requestResolve(const QString &id, const QString &requestKey)
 {
     const QString base = gatewayBase();
     if (base.isEmpty() || id.isEmpty() || umpGatewayDown()) {
-        QTimer::singleShot(0, this, [this, id] { emit titleResolved(id, false); });
+        QTimer::singleShot(0, this, [this, id, requestKey] {
+            emit titleResolved(id, false);
+            if (!requestKey.isEmpty()) emit movieSourceReady(requestKey, id, false);
+        });
         return;
     }
     // What to look for, for a film the gateway's catalog does not hold (a search hit): its own card wins
@@ -475,7 +524,7 @@ void Catalog::requestResolve(const QString &id)
     applyGatewayAuth(req);
     req.setTransferTimeout(35000);   // one live umedia search (Russian title, then the original) when the memo has nothing
     QNetworkReply *reply = m_nam->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, id] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id, requestKey] {
         reply->deleteLater();
         umpGatewayReport(umpReplyReachedGateway(reply));
         const QVariantMap r = reply->error() == QNetworkReply::NoError
@@ -499,6 +548,7 @@ void Catalog::requestResolve(const QString &id)
             }
         }
         emit titleResolved(id, available);
+        if (!requestKey.isEmpty()) emit movieSourceReady(requestKey, id, available);
     });
 }
 
@@ -669,6 +719,13 @@ void Catalog::adoptRoot(QVariantMap fresh)
         for (const QString &id : std::as_const(m_mergedSeriesIds)) {
             QVariantMap byId = eps.value(id).toMap();
             const QVariantMap live = oldEps.value(id).toMap();   // fetched this session: fresher
+            const auto priorTitle = oldTitles.value(id).toMap();
+            const auto projectedTitle = titles.value(id).toMap();
+            const auto priorImdb = priorTitle.value("imdbId").toString();
+            const auto projectedImdb = projectedTitle.value("imdbId").toString();
+            const bool canFill = !id.startsWith(QLatin1String("ytm_")) && !priorTitle.value("sourceEpisodeOrder").toBool()
+                && !projectedTitle.value("sourceEpisodeOrder").toBool()
+                && (priorImdb.isEmpty() || projectedImdb.isEmpty() || priorImdb == projectedImdb);
             for (auto it = live.constBegin(); it != live.constEnd(); ++it) {
                 // ...unless umedia listed it for us in direct mode: file-name labels («Сериал s04e01
                 // LostFilm»), no stills, no runtimes. The gateway's projection carries the overlaid
@@ -679,7 +736,10 @@ void Catalog::adoptRoot(QVariantMap fresh)
                     m_directSeasons.remove(dk);
                     continue;
                 }
-                byId.insert(it.key(), it.value());
+                if (canFill && byId.contains(it.key()))
+                    byId.insert(it.key(), fillMissingEpisodeMetadata(it.value().toList(), byId.value(it.key()).toList()));
+                else
+                    byId.insert(it.key(), it.value());
             }
             if (!byId.isEmpty()) eps.insert(id, byId);
         }
@@ -1162,6 +1222,11 @@ QUrl Catalog::seriesUrl(const QString &id, int season, const QString &imdbId) co
 int Catalog::mergeSeries(const QString &id, int season, const QJsonObject &reply, bool fromDirect)
 {
     const int seasons = reply.value("seasons").toInt();
+    const QString knownImdb = imdbIdFor(id);
+    const QString im = reply.value("imdbId").toString();
+    const bool canFill = !id.startsWith(QLatin1String("ytm_")) && !reply.value("sourceEpisodeOrder").toBool()
+        && !titlesMap().value(id).toMap().value("sourceEpisodeOrder").toBool()
+        && (im.isEmpty() || knownImdb.isEmpty() || im == knownImdb);
     QVariantList eps;
     for (const QJsonValue &v : reply.value("episodes").toArray())
         eps.append(v.toObject().toVariantMap());
@@ -1172,7 +1237,6 @@ int Catalog::mergeSeries(const QString &id, int season, const QJsonObject &reply
     // The gateway names the tconst it matched a bare umedia ref to ("imdbId", when it knows one).
     // Keep it: the title page, the continue row and direct mode's TMDB lookups all identify the show
     // by it, and a cat_id ref carries none of its own. Never overwrite a tconst already known.
-    const QString im = reply.value("imdbId").toString();
     if (!im.isEmpty()) {
         QVariantMap titles = m_root.value("titles").toMap();
         QVariantMap t = titles.value(id).toMap();
@@ -1216,7 +1280,9 @@ int Catalog::mergeSeries(const QString &id, int season, const QJsonObject &reply
         QVariantMap epRoot = m_root.value("episodes").toMap();
         QVariantMap byId = epRoot.value(id).toMap();
         const QString sk = QString::number(season);
-        if (byId.value(sk).toList() != eps) {
+        const auto previous = byId.value(sk).toList();
+        if (canFill) eps = fillMissingEpisodeMetadata(std::move(eps), previous);
+        if (previous != eps) {
             byId.insert(sk, eps);
             epRoot.insert(id, byId);
             m_root.insert("episodes", epRoot);

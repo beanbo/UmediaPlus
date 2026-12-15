@@ -246,6 +246,93 @@ Result<Tmdb::Certifications> Tmdb::certifications(const std::string &tconst, boo
     return c;
 }
 
+Result<Tmdb::RecFeatures> Tmdb::recFeatures(const std::string &tconst, bool isTv) const {
+    if (!enabled()) return SourceError::Unsupported;
+    if (tconst.empty()) return RecFeatures{};
+    auto fBody = apiGet("/find/" + urlEncode(tconst) + "?external_source=imdb_id");
+    if (!fBody) return fBody.error();
+    const json fj = json::parse(*fBody, nullptr, /*allow_exceptions=*/false);
+    if (!fj.is_object() || !fj.contains("movie_results") || !fj.contains("tv_results")) return SourceError::Parse;
+    auto pick = [&](const char *key) -> const json * {
+        if (fj[key].is_array() && !fj[key].empty() && fj[key][0].is_object()) return &fj[key][0];
+        return nullptr;
+    };
+    const json *hit = isTv ? pick("tv_results") : pick("movie_results");
+    bool tv = isTv;
+    if (!hit) { hit = isTv ? pick("movie_results") : pick("tv_results"); tv = !isTv; }
+    if (!hit || !hit->contains("id") || !(*hit)["id"].is_number_integer()) return RecFeatures{};
+
+    RecFeatures f;
+    f.tmdbId = (*hit)["id"].get<int>();
+    f.tv = tv;
+    if (f.tmdbId <= 0) return RecFeatures{};
+
+    auto body = apiGet(std::string(tv ? "/tv/" : "/movie/") + std::to_string(f.tmdbId)
+                       + "?append_to_response=credits,keywords,recommendations,similar&language=en-US");
+    if (!body) return body.error() == SourceError::NotFound ? Result<RecFeatures>(f) : body.error();
+    const json j = json::parse(*body, nullptr, /*allow_exceptions=*/false);
+    if (!j.is_object() || !j.contains("id") || !j["id"].is_number_integer()) return SourceError::Parse;
+
+    f.originalLanguage = strField(j, "original_language");
+    if (j.contains("belongs_to_collection") && j["belongs_to_collection"].is_object()
+        && j["belongs_to_collection"].contains("id") && j["belongs_to_collection"]["id"].is_number_integer()) {
+        f.collectionId = j["belongs_to_collection"]["id"].get<int>();
+    }
+    if (j.contains("genres") && j["genres"].is_array()) {
+        for (const auto &g : j["genres"]) {
+            const std::string n = strField(g, "name");
+            if (!n.empty()) f.genres.push_back(n);
+        }
+    }
+    auto pushUnique = [](std::vector<int> &dst, int id, size_t cap) {
+        if (id <= 0 || dst.size() >= cap) return;
+        for (int x : dst) if (x == id) return;
+        dst.push_back(id);
+    };
+    // Keywords: TMDB uses keywords.keywords for movies and keywords.results for TV.
+    if (j.contains("keywords") && j["keywords"].is_object()) {
+        const json &kwObj = j["keywords"];
+        const char *kwKey = kwObj.contains("keywords") && kwObj["keywords"].is_array() ? "keywords"
+                          : (kwObj.contains("results") && kwObj["results"].is_array() ? "results" : nullptr);
+        if (kwKey) {
+            for (const auto &k : kwObj[kwKey])
+                if (k.is_object() && k.contains("id") && k["id"].is_number_integer())
+                    pushUnique(f.keywords, k["id"].get<int>(), 24);
+        }
+    }
+    // TV showrunners live in created_by; movie directors live in credits.crew.
+    if (j.contains("created_by") && j["created_by"].is_array()) {
+        for (const auto &cb : j["created_by"])
+            if (cb.is_object() && cb.contains("id") && cb["id"].is_number_integer())
+                pushUnique(f.directors, cb["id"].get<int>(), 6);
+    }
+    if (j.contains("credits") && j["credits"].is_object()) {
+        const json &cr = j["credits"];
+        if (cr.contains("crew") && cr["crew"].is_array()) {
+            for (const auto &c : cr["crew"])
+                if (c.is_object() && strField(c, "job") == "Director"
+                    && c.contains("id") && c["id"].is_number_integer())
+                    pushUnique(f.directors, c["id"].get<int>(), 6);
+        }
+        if (cr.contains("cast") && cr["cast"].is_array()) {
+            for (const auto &c : cr["cast"])
+                if (c.is_object() && c.contains("id") && c["id"].is_number_integer())
+                    pushUnique(f.cast, c["id"].get<int>(), 8);
+        }
+    }
+    auto readIdList = [&](const char *field, std::vector<int> &dst, size_t cap) {
+        if (!j.contains(field) || !j[field].is_object()) return;
+        const json &o = j[field];
+        if (!o.contains("results") || !o["results"].is_array()) return;
+        for (const auto &it : o["results"])
+            if (it.is_object() && it.contains("id") && it["id"].is_number_integer())
+                pushUnique(dst, it["id"].get<int>(), cap);
+    };
+    readIdList("recommendations", f.recommendations, 20);
+    readIdList("similar", f.similar, 20);
+    return f;
+}
+
 Result<Tmdb::NextAir> Tmdb::nextAir(const std::string &title, int year) const {
     if (!enabled()) return SourceError::Unsupported;
     // 1) find the show's TMDB id via search/tv.

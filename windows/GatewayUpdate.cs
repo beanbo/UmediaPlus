@@ -247,7 +247,8 @@ internal sealed class GatewayUpdate {
         var parts = path.Split('/');
         return parts.Length == 2 && pathPart.IsMatch(parts[1]) && !reserved.IsMatch(parts[1]) &&
             ((parts[0] == "licenses" && parts[1].EndsWith(".txt", StringComparison.OrdinalIgnoreCase)) ||
-             (parts[0] == "docs" && parts[1].EndsWith(".md", StringComparison.OrdinalIgnoreCase)));
+             (parts[0] == "docs" && parts[1].EndsWith(".md", StringComparison.OrdinalIgnoreCase)) ||
+             (parts[0] == "tools" && parts[1].EndsWith(".py", StringComparison.OrdinalIgnoreCase)));
     }
 
     static Slot ReadStamp(string path) {

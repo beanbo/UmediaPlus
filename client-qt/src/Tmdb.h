@@ -86,6 +86,11 @@ public:
     //          landscapeUrl:string (16:9 backdrop; "" if none — caller then keeps the poster) }.
     Q_INVOKABLE void fetchLatestSeason(const QString &key, const QString &title, int year, const QString &imdbId);
 
+    // A franchise comes from the actual movie's collection, not a title prefix.
+    // Resolve IMDb ids lazily, only for the part a viewer chose to play.
+    Q_INVOKABLE void fetchMovieCollection(const QString &key, const QString &title, int year, const QString &imdbId);
+    Q_INVOKABLE void fetchMovieIdentity(const QString &key, int movieId);
+
     // Person (actor/director) search + their filmography (#9), client-side. searchPerson emits
     // personsReady(key, [{id,name,role,profile,popularity}]); fetchPersonCredits emits
     // personCreditsReady(key, [Poster-shaped credit maps], ok). The persons cache is keyed by
@@ -97,6 +102,8 @@ public:
 
 signals:
     void accessChanged();
+    void movieCollectionReady(const QString &key, const QVariantMap &collection);
+    void movieIdentityReady(const QString &key, int movieId, const QString &imdbId);
     void posterReady(const QString &key, const QString &url);
     // `imdbId` echoes the tconst the stills were resolved for, so the consumer can reject a late
     // cross-title delivery (two shows sharing placeholder episode numbers must never swap stills).
@@ -111,6 +118,11 @@ signals:
     void personCreditsReady(const QString &key, const QVariantList &credits, bool ok);
 
 private:
+    void loadMovieCollection(const QString &key, int movieId, const QString &expectedImdb);
+    QHash<int, QVariantMap> m_movieCollections; // empty only after a confirmed non-member
+    QHash<int, QString> m_movieImdb;
+    QHash<QString, int> m_movieIds;
+
     // Resolve a (title|imdbId) to a TMDB tv id, then invoke cb(id, ok) (id 0 = not found). Cached on
     // ok only. `ok` is false when the lookup itself failed, so a caller can tell "TMDB has no such
     // show" (don't retry) from "we couldn't ask" (do retry) — see getJson.

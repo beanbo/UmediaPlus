@@ -1782,6 +1782,9 @@ void VlcVideoItem::playVlc()
     umpApplyLevel(m_mp, m_audioNormalize, m_vlcLevel);
 
     // Tracks belong to the previous media; clear until the new ones are enumerated (poll()).
+    if (m_positionMs != 0) { m_positionMs = 0; emit positionMsChanged(); }
+    if (m_durationMs != 0) { m_durationMs = 0; emit durationMsChanged(); }
+    if (m_loadErrorCount != 0) { m_loadErrorCount = 0; emit loadErrorCountChanged(); }
     if (!m_audioTracks.isEmpty()) { m_audioTracks.clear(); emit audioTracksChanged(); }
     if (!m_audioTrack.isEmpty()) { m_audioTrack.clear(); emit audioTrackChanged(); }
     if (!m_subtitleTracks.isEmpty()) { m_subtitleTracks.clear(); emit subtitleTracksChanged(); }
@@ -2991,6 +2994,7 @@ bool VlcVideoItem::playExo(qint64 startMs)
     // fire QML's resume/applySavedPrefs against an empty track list.
     if (m_positionMs != 0) { m_positionMs = 0; emit positionMsChanged(); }
     if (m_durationMs != 0) { m_durationMs = 0; emit durationMsChanged(); }
+    if (m_loadErrorCount != 0) { m_loadErrorCount = 0; emit loadErrorCountChanged(); }
     setStatus(QStringLiteral("buffering"));
     if (m_bufferingPercent != 0) { m_bufferingPercent = 0; emit bufferingPercentChanged(); }
     m_exoFresh = false;
@@ -3508,6 +3512,11 @@ void VlcVideoItem::pollExo()
         exoDrainLog();   // ExoPlayer's telemetry lines, twice a second
     if (!exoActive() || !m_exoFresh)
         return;
+    const int loadErrs = ExoEngine::loadErrors();
+    if (loadErrs != m_loadErrorCount) {
+        m_loadErrorCount = loadErrs;
+        emit loadErrorCountChanged();
+    }
     // Belt and braces for the state machine above: ExoPlayer said this media failed before its first
     // frame, but the snapshot is no longer "error" — a seek (QML's resume seek lands right after the
     // "no decoder for this video" verdict) used to clear it, and the player then sat paused at the

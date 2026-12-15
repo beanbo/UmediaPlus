@@ -1401,7 +1401,7 @@ void Haiku::runCommand(const QString &command, const QString &how, const Cmd &wh
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (quickCommand(command)) { feedback(gen, QStringLiteral("quick"), QString(), true, false); return; }
     m_lastQuick = 0;
-    if (mediaCommand(command, gen, false)) return;
+    if (mediaCommand(command, gen, false, who.followUp)) return;
     if (kidsCommand(command, gen, who, earDecides())) return;
     if (localAnswer(command, gen)) return;
     // «спасибо», «молодец», «люблю тебя»: a heart — no agent, no voice.
@@ -1589,14 +1589,21 @@ void Haiku::converse(const QString &command, bool claude, qint64 startedMs, int 
             }
             // An answer to a question that is a picture — where the vacuum is, how warm the bedroom is — or his
             // «Не расслышал»: shown, not said. An answer all the same: the follow-up window (none of a voice to
-            // outlast); «Не расслышал» has opened its own.
-            if (pictureInstead(command, speech, who, startedMs)) {
-                wakeWindow();
-                if (!m_window.isActive()) openWindow(kFollowMs, false, false, After::Answer);
+            // outlast); «Не расслышал» has opened its own (except on a nameless follow-up, which fades quietly).
+            if (pictureInstead(command, speech, who, startedMs, followUp)) {
+                if (!(followUp && m_phase == QLatin1String("cancel"))) {
+                    wakeWindow();
+                    if (!m_window.isActive()) openWindow(kFollowMs, false, false, After::Answer);
+                }
                 return;
             }
             // Something simply done — the vacuum sent off, the lights, the heating: a scene, not a voice.
-            if (sceneInstead(command, speech, who, startedMs)) { doneWindow(); return; }
+            // Do not open a follow-up window right after starting a film or music (it catches TV dialogue).
+            QString sceneKind;
+            if (sceneInstead(command, speech, who, startedMs, &sceneKind)) {
+                if (sceneKind != QLatin1String("film") && sceneKind != QLatin1String("music")) doneWindow();
+                return;
+            }
             m_wakeAfterAnswer = wakeAfter;         // onSpeech: the card listens for the name's command after the voice
             finish(speech, who, startedMs, gen);
             // A question back («Какую комнату?»): the answer may come without the wake word. HA's own
@@ -1700,7 +1707,7 @@ bool Haiku::quickCommand(const QString &command)
 // window, where «ещё» / «ещё назад» go on without the name. «отмена» / «замолчи» just take the card away;
 // «стоп» / «хватит» do that too said into a conversation (dialogLive), pause the film otherwise and, with nothing
 // playing, also just take the card away (APK 75; it went to the agents before).
-bool Haiku::mediaCommand(const QString &command, int gen, bool window)
+bool Haiku::mediaCommand(const QString &command, int gen, bool window, bool followUp)
 {
     using C = VoiceMedia::Cmd;
     VoiceMedia::Intent in = VoiceMedia::parse(command);
@@ -1747,7 +1754,7 @@ bool Haiku::mediaCommand(const QString &command, int gen, bool window)
     const int commandGen = gen > 0 ? gen : m_gen;
     const qint64 actionAt=UmpDebug::actionClock();
     const QJSValue r = m_mediaFn.call({QJSValue(VoiceMedia::name(in.cmd)), QJSValue(double(ms)), QJSValue(in.target),
-                                       QJSValue(in.dir), QJSValue(in.rate), QJSValue(commandGen)});
+                                       QJSValue(in.dir), QJSValue(in.rate), QJSValue(commandGen), QJSValue(followUp)});
     if (r.isError()) {
         UmpDebug::note(QStringLiteral("HAIKU media: voiceMedia() failed: %1").arg(r.toString()));
         return in.cmd == C::Halt ? dismiss(nothingPlays) : false;
@@ -1767,6 +1774,12 @@ bool Haiku::mediaCommand(const QString &command, int gen, bool window)
             setPhase(QStringLiteral("think"), 5000);
         else
             sponsorSkipResult(commandGen, false, res.value(QStringLiteral("label")).toString());
+        return true;
+    }
+    if (in.cmd == C::Song && res.value(QStringLiteral("pending")).toBool()) {
+        m_lastQuick = 0;
+        m_lastMedia.clear();
+        setPhase(QStringLiteral("think"), 25000);
         return true;
     }
     const QString done = res.value(QStringLiteral("done")).toString();
@@ -1818,6 +1831,12 @@ bool Haiku::mediaCommand(const QString &command, int gen, bool window)
         const QString title = res.value(QStringLiteral("title")).toString(), artist = res.value(QStringLiteral("artist")).toString();
         line = artist.isEmpty() ? QStringLiteral("«%1»").arg(title) : QStringLiteral("%1 — «%2»").arg(artist, title);
         hold = 5200 + int(line.size()) * 40;
+    } else if (done == QLatin1String("lyrics")) {    // synced lyrics toggled in MusicPlayerScreen
+        const bool on = res.value(QStringLiteral("on")).toBool();
+        glyph = {{QStringLiteral("k"), QStringLiteral("cc")}, {QStringLiteral("var"), on ? QStringLiteral("on") : QStringLiteral("off")},
+                 {QStringLiteral("ok"), ok}};
+        line = !ok ? (label.isEmpty() ? QStringLiteral("Текст недоступен") : label)
+             : on ? QStringLiteral("Текст песни включён") : QStringLiteral("Текст песни скрыт");
     } else if (done == QLatin1String("save")) {      // a heart dropping into a bookmark
         glyph = {{QStringLiteral("k"), QStringLiteral("save")}, {QStringLiteral("ok"), ok}};
         const QString what = res.value(QStringLiteral("what")).toString();
@@ -1865,6 +1884,27 @@ void Haiku::sponsorSkipResult(int gen, bool ok, const QString &line)
         UmpDebug::note(QStringLiteral("HAIKU media: sponsor — %1").arg(line));
     }
     feedback(gen, QStringLiteral("media"), QStringLiteral("sponsor"), current && ok, !current);
+}
+
+void Haiku::songRecognizeResult(int gen, bool ok, const QString &title, const QString &artist,
+                                const QString &cover, const QString &error)
+{
+    const bool current = isCurrentCommand(gen);
+    if (current) {
+        if (ok && !title.isEmpty()) {
+            QJsonObject glyph{{QStringLiteral("k"), QStringLiteral("vinyl")}, {QStringLiteral("img"), cover}};
+            const QString line = artist.isEmpty() ? QStringLiteral("«%1»").arg(title)
+                                                  : QStringLiteral("%1 — «%2»").arg(artist, title);
+            showGlyph(glyph, line, 5600 + int(line.size()) * 40);
+            UmpDebug::note(QStringLiteral("HAIKU media: song recognize — %1").arg(line));
+        } else {
+            const QString line = error.isEmpty() ? QStringLiteral("Не удалось узнать песню") : error;
+            showGlyph({{QStringLiteral("k"), QStringLiteral("vinyl")}, {QStringLiteral("ok"), false}},
+                      line, kGlyphLineMs + int(line.size()) * 30);
+            UmpDebug::note(QStringLiteral("HAIKU media: song recognize miss — %1").arg(line));
+        }
+    }
+    feedback(gen, QStringLiteral("media"), QStringLiteral("song"), current && ok, !current);
 }
 
 // Kids mode by voice (VoiceKids.h, docs/27-kids-mode.md stage 5): Main.qml's voiceKids() does it — enters the mode
@@ -1931,10 +1971,12 @@ void Haiku::showGlyph(const QJsonObject &glyph, const QString &line, int holdMs)
     setPhase(QStringLiteral("glyph"), holdMs);
 }
 
-bool Haiku::sceneInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs)
+bool Haiku::sceneInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs,
+                         QString *kindOut)
 {
     const VoiceScene::Scene sc = VoiceScene::fromAnswer(command, speech);
     if (sc.kind.isEmpty()) return false;
+    if (kindOut) *kindOut = sc.kind;
     UmpDebug::note(QStringLiteral("HAIKU answer (%1, %2 ms, silent scene %3%4): %5")
                        .arg(who).arg(nowMs() - startedMs)
                        .arg(sc.kind, sc.variant.isEmpty() ? QString() : QStringLiteral("/") + sc.variant)
@@ -1957,7 +1999,8 @@ bool Haiku::sceneInstead(const QString &command, const QString &speech, const QS
     return true;
 }
 
-bool Haiku::pictureInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs)
+bool Haiku::pictureInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs,
+                           bool followUp)
 {
     const VoiceScene::Scene sc = VoiceScene::answerPicture(command, speech);
     if (sc.kind.isEmpty()) return false;
@@ -1970,6 +2013,13 @@ bool Haiku::pictureInstead(const QString &command, const QString &speech, const 
         glyph.insert(QStringLiteral("v"), sc.variant);
     }
     if (sc.kind == QLatin1String("huh")) {
+        // A nameless follow-up that GPT could not understand («Не расслышал») is usually room chatter or
+        // TV dialogue — fade out instead of opening a fresh non-followup question window.
+        if (followUp) {
+            m_answer.clear();
+            setPhase(QStringLiteral("cancel"), 900);
+            return true;
+        }
         // He did not catch it: the spark tilts its head under a «?» for as long as the repeat may come —
         // the same window his spoken «Что сделать?» would have opened (no voice to outlast here).
         const int window = kWindowMs + int(sc.line.size()) * 70;
@@ -2597,10 +2647,12 @@ void Haiku::weatherShow(const QString &command, const QJsonObject &state, const 
         const QString line = rain ? QStringLiteral("Возьми зонт: %1 %2").arg(when, what)
                                   : tomorrow ? QStringLiteral("Зонт не нужен: завтра без осадков")
                                              : QStringLiteral("Зонт не нужен: ближайшие 12 часов без осадков");
-        UmpDebug::note(QStringLiteral("HAIKU weather: an umbrella (%1, silent)").arg(rain ? what : QStringLiteral("dry")));
-        const int hold = kSceneMs + 1500 + int(line.size()) * 60;
-        showBubble(line, QStringLiteral("answer"), hold);
-        showGlyph(QJsonObject{{QStringLiteral("k"), QStringLiteral("umbrella")}, {QStringLiteral("rain"), rain}}, line, hold);
+        UmpDebug::note(QStringLiteral("HAIKU weather: an umbrella (%1, spoken)").arg(rain ? what : QStringLiteral("dry")));
+        m_card = QStringLiteral("glyph");
+        m_cardData = QString::fromUtf8(QJsonDocument(
+            QJsonObject{{QStringLiteral("k"), QStringLiteral("umbrella")}, {QStringLiteral("rain"), rain}})
+            .toJson(QJsonDocument::Compact));
+        finish(line, QStringLiteral("weather"), startedMs, gen);
         feedback(gen, QStringLiteral("weather"), QStringLiteral("umbrella"), true, false);
         return;
     }
@@ -2779,15 +2831,26 @@ void Haiku::art(const QVariant &arg)
 
 void Haiku::setLiveResultVisible(bool visible)
 {
+    const bool becameVisible = visible && !m_resultVisible;
+    m_resultVisible = visible;
+    if (becameVisible) m_resultOpenedGen = m_gen;
+    else if (!visible) m_resultOpenedGen = -1;
 #if defined(Q_OS_ANDROID)
-    if (!m_liveVoice) return;
     QJniObject act = QNativeInterface::QAndroidApplication::context();
-    if (act.isValid())
-        QJniObject::callStaticMethod<void>("org/umediaplus/TroyLiveScene", "showResult", "(Landroid/app/Activity;Z)V",
-                                           act.object(), jboolean(visible));
+    if (act.isValid()) {
+        if (m_liveVoice) {
+            QJniObject::callStaticMethod<void>("org/umediaplus/TroyLiveScene", "showResult", "(Landroid/app/Activity;Z)V",
+                                               act.object(), jboolean(visible));
+        } else if (becameVisible && m_card != QLatin1String("enroll") && !m_phase.isEmpty()) {
+            // A full-screen TV result just opened: dismiss the floating Troy card so it does not cover
+            // the screen (TTS keeps playing if active).
+            QJniObject::callStaticMethod<void>("org/umediaplus/UmpTroy", "hide", "(Landroid/app/Activity;)V",
+                                               act.object());
+        }
+    }
     QJniEnvironment().checkAndClearExceptions();
 #else
-    Q_UNUSED(visible);
+    Q_UNUSED(becameVisible);
 #endif
 }
 
@@ -3032,16 +3095,27 @@ void Haiku::setPhase(const QString &phase, int holdMs, bool tentative)
     const bool result = phase == "answer" || phase == "speak" || phase == "done" || phase == "glyph" ||
                         phase == "light" || phase == "error";
     const qint64 started = result && UmpDebug::state().enabled ? m_routeAt.value(m_gen) : 0;
-    if (act.isValid())
-        QJniObject::callStaticMethod<void>(
-            "org/umediaplus/UmpTroy", "update",
-            "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;IIJ)V",
-            act.object(), QJniObject::fromString(cardName()).object<jstring>(),
-            QJniObject::fromString(phase).object<jstring>(), QJniObject::fromString(heard).object<jstring>(),
-            QJniObject::fromString(answer).object<jstring>(), jint(m_speechMs),
-            QJniObject::fromString(m_card).object<jstring>(), QJniObject::fromString(m_cardData).object<jstring>(),
-            jint((tentative ? kTroyTentative : 0) | (m_liveVoice ? kTroyLive : 0)), jint(started ? m_gen : 0),
-            jlong(started ? UmpDebug::actionClock() - started : 0));
+    if (act.isValid()) {
+        const bool suppressForResult = !m_liveVoice && m_resultVisible && m_resultOpenedGen == m_gen
+            && m_card != QLatin1String("enroll")
+            && (phase == QLatin1String("answer") || phase == QLatin1String("speak")
+                || phase == QLatin1String("done") || phase == QLatin1String("glyph")
+                || phase == QLatin1String("listen"));
+        if (suppressForResult) {
+            QJniObject::callStaticMethod<void>("org/umediaplus/UmpTroy", "hide", "(Landroid/app/Activity;)V",
+                                               act.object());
+        } else {
+            QJniObject::callStaticMethod<void>(
+                "org/umediaplus/UmpTroy", "update",
+                "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;IIJ)V",
+                act.object(), QJniObject::fromString(cardName()).object<jstring>(),
+                QJniObject::fromString(phase).object<jstring>(), QJniObject::fromString(heard).object<jstring>(),
+                QJniObject::fromString(answer).object<jstring>(), jint(m_speechMs),
+                QJniObject::fromString(m_card).object<jstring>(), QJniObject::fromString(m_cardData).object<jstring>(),
+                jint((tentative ? kTroyTentative : 0) | (m_liveVoice ? kTroyLive : 0)), jint(started ? m_gen : 0),
+                jlong(started ? UmpDebug::actionClock() - started : 0));
+        }
+    }
     QJniEnvironment().checkAndClearExceptions();
 #else
     Q_UNUSED(tentative);

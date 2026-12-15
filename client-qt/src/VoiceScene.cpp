@@ -26,6 +26,16 @@ QRegularExpression re(const char *pattern)
 
 bool has(const QString &text, const QRegularExpression &r) { return r.match(text).hasMatch(); }
 
+QString stripQuotes(const QString &s)
+{
+    QString t = s;
+    static const QRegularExpression guillemets(QStringLiteral("«[^»]*»"));
+    static const QRegularExpression dquotes(QStringLiteral("\"[^\"]*\""));
+    t.replace(guillemets, QStringLiteral(" "));
+    t.replace(dquotes, QStringLiteral(" "));
+    return t;
+}
+
 // The agent says it DID something: «Готово, …», or a verb of a thing done or being done right now.
 // Not an offer («могу включить музыку») and not a state («свет горит в офисе»).
 bool done(const QString &a)
@@ -39,7 +49,8 @@ bool done(const QString &a)
         "|(^| )(поехал|поехала|едет|начал|начала|начинаю|приступил|приступила)( |$)"
         "|(^| )(убав|прибав|сниз|повыс)(ил|ила)( |$)|(^| )(играет|играют|идут|идет|заиграла|заиграл)( |$)"
         "|(^| )(погасил|погасила|погас|погасло|погасли|зажгла|зажег|зажгли)( |$)"
-        "|(^| )на паузе( |$)|(^| )продолжа(ю|ет|ем)( |$)|(^| )возобнов\\w*");
+        "|(^| )на паузе( |$)|(^| )продолжа(ю|ет|ем)( |$)|(^| )продолжено( |$)"
+        "|(^| )возобнов(ил|ила|или|лен|лена|лено|ляю)( |$)");
     return has(a, r);
 }
 
@@ -176,7 +187,25 @@ bool freshStart(const QString &command)
 Scene answerPicture(const QString &command, const QString &answer)
 {
     Scene s;
-    const QString a = normalize(answer), c = normalize(command);
+    const QString aFull = normalize(answer), c = normalize(command);
+    // Confirmations of saving notes, tasks, clarifications or memory must always be spoken —
+    // never turned into a silent home/player glyph by quoted commands or words inside the note.
+    static const QRegularExpression metaCmd = re(
+        "^(?:(?:а|ну|давай|пожалуйста|я бы хотел|хочу|можно|можешь) )*"
+        "(?:запиш\\w*|помет\\w*|отмет\\w*|допиш\\w*|уточн\\w*|запомн\\w*|напомн\\w*"
+        "|добав\\w* (?:в |уточнен\\w*|заметк\\w*|пункт\\w*|задач\\w*)"
+        "|созда\\w* задан\\w*|задач\\w* для|задан\\w* для)");
+    static const QRegularExpression metaAns = re(
+        "^(?:(?:готово|хорошо|сделано|окей|ок|есть|принято) )*"
+        "(?:записал\\w*|пометил\\w*|отметил\\w*|дописал\\w*|запомнил\\w*|уточнил\\w*"
+        "|сохранил\\w* в (?:спис\\w*|памят\\w*|заметк\\w*))"
+        "|^(?:(?:готово|хорошо|сделано|окей|ок|есть|принято) )*"
+        "(?:добавил\\w*|сохранил\\w*|обновил\\w*|внес\\w*|создал\\w*) "
+        "(?:в |уточнен\\w*|задач\\w*|задан\\w*|пункт\\w*|заметк\\w*|факт\\w*|запис\\w*|напоминан\\w*)"
+        "|(^| )(?:в памят\\w*)( |$)");
+    if (has(c, metaCmd) || has(aFull, metaAns)) return Scene{};
+
+    const QString a = normalize(stripQuotes(answer));
     const QString text = answer.trimmed();
     if (text.isEmpty() || text.size() > 160) return s;
 
@@ -212,10 +241,15 @@ Scene answerPicture(const QString &command, const QString &answer)
     }
 
     // «Сколько градусов в спальне?» → «В спальне 22,5 градуса». One number only: «в спальне 22, в зале
-    // 23» is a list to hear.
+    // 23» is a list to hear. Restricted to indoor/household places so external city/country weather
+    // questions are spoken aloud.
     static const QRegularExpression askTemp = re("(сколько|какая) (сейчас )?(градус|температур)|(^| )(тепло|холодно|жарко) ли|температура в");
     static const QRegularExpression outside = re("на улиц|за окн|снаружи|погод");
-    if (has(c, askTemp) && !has(c, outside)) {
+    static const QRegularExpression homeTemp = re(
+        "(^| )(в спальн|в зал|в гостин|в кухн|на кухн|в офис|в кабинет|в коридор|в прихож|в ванн|в кладов|в детск"
+        "|на балкон|в балкон|в лоджи|на лоджи|в комнат|в доме|дома|в квартир|в холодильн|в морозилк|в духовк|в бойлер"
+        "|кондиц|бризер|тут|здесь)");
+    if (has(c, askTemp) && !has(c, outside) && (has(c, homeTemp) || has(a, homeTemp))) {
         // On the raw text: «22,5 градуса», «22.45°C», «22 °», «минус 18 градусов», «-18 °C» (the Ear session's
         // port, 17.10.2026: the minus and the second decimal were lost). A sign right after a digit is a
         // range («21-22 градуса»), not a minus.
@@ -247,7 +281,25 @@ Scene fromAnswer(const QString &command, const QString &answer)
 {
     Scene s;
     if (!plainConfirmation(answer)) return s;
-    const QString a = normalize(answer), c = normalize(command);
+    const QString aFull = normalize(answer), c = normalize(command);
+    // Confirmations of saving notes, tasks, clarifications or memory must always be spoken —
+    // never turned into a silent home/player glyph by quoted commands or words inside the note.
+    static const QRegularExpression metaCmd = re(
+        "^(?:(?:а|ну|давай|пожалуйста|я бы хотел|хочу|можно|можешь) )*"
+        "(?:запиш\\w*|помет\\w*|отмет\\w*|допиш\\w*|уточн\\w*|запомн\\w*|напомн\\w*"
+        "|добав\\w* (?:в |уточнен\\w*|заметк\\w*|пункт\\w*|задач\\w*)"
+        "|созда\\w* задан\\w*|задач\\w* для|задан\\w* для)");
+    static const QRegularExpression metaAns = re(
+        "^(?:(?:готово|хорошо|сделано|окей|ок|есть|принято) )*"
+        "(?:записал\\w*|пометил\\w*|отметил\\w*|дописал\\w*|запомнил\\w*|уточнил\\w*"
+        "|сохранил\\w* в (?:спис\\w*|памят\\w*|заметк\\w*))"
+        "|^(?:(?:готово|хорошо|сделано|окей|ок|есть|принято) )*"
+        "(?:добавил\\w*|сохранил\\w*|обновил\\w*|внес\\w*|создал\\w*) "
+        "(?:в |уточнен\\w*|задач\\w*|задан\\w*|пункт\\w*|заметк\\w*|факт\\w*|запис\\w*|напоминан\\w*)"
+        "|(^| )(?:в памят\\w*)( |$)");
+    if (has(c, metaCmd) || has(aFull, metaAns)) return Scene{};
+
+    const QString a = normalize(stripQuotes(answer));
     const QString both = c + QLatin1String(" | ") + a;
     s.line = line(answer);
     auto is = [&s](const char *kind, const char *variant = "") {
@@ -272,9 +324,11 @@ Scene fromAnswer(const QString &command, const QString &answer)
     const bool hasTitle = answer.contains(QChar(0x00AB));   // «…»
 
     // The player, when the TV did not report it itself (Haiku::uiDone): Claude's «… на паузе».
-    static const QRegularExpression paused = re("(^| )на паузе( |$)|постав\\w* на паузу");
+    static const QRegularExpression paused = re("(^| )на паузе( |$)|(^| )постав(ил|ила|или|лен|лена|лено|лю) на паузу");
     if (has(a, paused)) return is("pause");
-    static const QRegularExpression resumed = re("снова (идут|идет|играет)|(^| )продолжа(ю|ет|ем)( |$)|возобнов|снял\\w* с паузы");
+    static const QRegularExpression resumed = re(
+        "снова (идут|идет|играет)|(^| )продолжа(ю|ет|ем)( |$)|(^| )продолжено( |$)"
+        "|(^| )возобнов(ил|ила|или|лен|лена|лено|ляю)( |$)|(^| )сня(л|ла|ли|т|та|то) с паузы");
     if (has(a, resumed)) return is("play");
 
     static const QRegularExpression musicWords = re("музык|песн|трек|подборк|плейлист|альбом|исполнител|радио");

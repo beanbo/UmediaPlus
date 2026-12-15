@@ -49,6 +49,7 @@
 // so a stamp always belongs to exactly one stored record. Stamps live in their own small file
 // (server_progress_stamps.json) because the store's file format belongs to core/.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -432,17 +433,21 @@ public:
         std::lock_guard<std::mutex> lk(m_);
         return at_.size();
     }
+    uint64_t revision() const { return revision_.load(std::memory_order_acquire); }
 
 private:
     bool persistLocked() const {
         nlohmann::json j = nlohmann::json::object();
         for (const auto &[k, v] : at_) j[k] = v;
-        return ump::writeFileAtomic(path_, j.dump());
+        const bool ok = ump::writeFileAtomic(path_, j.dump());
+        if (ok) revision_.fetch_add(1, std::memory_order_acq_rel);
+        return ok;
     }
 
     std::string path_;
     mutable std::mutex m_;
     std::map<std::string, long long> at_;
+    mutable std::atomic<uint64_t> revision_{0};
 };
 
 // Order for GET /api/progress: the most recently WATCHED first. Dated records by their stamp, newest

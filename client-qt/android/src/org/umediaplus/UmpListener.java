@@ -334,6 +334,92 @@ public final class UmpListener {
         }
     }
 
+    private static final int TTS_BOOST_MB = 300;   // +3.0 dB via Android LoudnessEnhancer on top of normalized Silero
+    private static volatile android.media.audiofx.LoudnessEnhancer ttsBoost;
+
+    private static void releaseBoost() {
+        android.media.audiofx.LoudnessEnhancer le = ttsBoost;
+        ttsBoost = null;
+        if (le != null) {
+            try { le.setEnabled(false); } catch (Throwable ignored) { }
+            try { le.release(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void attachBoost(MediaPlayer p) {
+        releaseBoost();
+        try {
+            int sid = p.getAudioSessionId();
+            if (sid <= 0) return;
+            android.media.audiofx.LoudnessEnhancer le = new android.media.audiofx.LoudnessEnhancer(sid);
+            le.setTargetGain(TTS_BOOST_MB);
+            le.setEnabled(true);
+            ttsBoost = le;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final int[] MP3_BR_V1_L3 = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+    private static final int[] MP3_BR_V2_L3 = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+    private static final int[] MP3_SR_V1 = {44100, 48000, 32000, 0};
+    private static final int[] MP3_SR_V2 = {22050, 24000, 16000, 0};
+    private static final int[] MP3_SR_V25 = {11025, 12000, 8000, 0};
+
+    /** Exact frame-counted MP3 duration (ms), or -1 if not Layer 3 MP3. Avoids MediaPlayer's 10x VBR-without-Xing bug. */
+    private static int mp3DurationMs(String path) {
+        if (path == null) return -1;
+        java.io.File f = new java.io.File(path);
+        long lenLong = f.length();
+        if (lenLong < 32 || lenLong > 4 * 1024 * 1024) return -1;
+        byte[] data = new byte[(int) lenLong];
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            int off = 0;
+            while (off < data.length) {
+                int r = in.read(data, off, data.length - off);
+                if (r <= 0) break;
+                off += r;
+            }
+            int n = off;
+            int pos = 0;
+            if (n >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') {
+                int sz = ((data[6] & 0x7f) << 21) | ((data[7] & 0x7f) << 14) | ((data[8] & 0x7f) << 7) | (data[9] & 0x7f);
+                pos = 10 + sz + ((data[5] & 0x10) != 0 ? 10 : 0);
+            }
+            double totalMs = 0.0;
+            int frames = 0;
+            while (pos + 4 <= n) {
+                int b0 = data[pos] & 0xff, b1 = data[pos + 1] & 0xff;
+                if (b0 != 0xff || (b1 & 0xe0) != 0xe0) {
+                    if (frames > 0) break;
+                    pos++;
+                    continue;
+                }
+                int ver = (b1 >> 3) & 3;
+                int layer = (b1 >> 1) & 3;
+                int b2 = data[pos + 2] & 0xff;
+                int brIdx = (b2 >> 4) & 0xf;
+                int srIdx = (b2 >> 2) & 3;
+                int pad = (b2 >> 1) & 1;
+                if (ver == 1 || layer != 1 || brIdx == 0 || brIdx == 15 || srIdx == 3) {
+                    if (frames > 0) break;
+                    pos++;
+                    continue;
+                }
+                int sr = (ver == 3) ? MP3_SR_V1[srIdx] : (ver == 2 ? MP3_SR_V2[srIdx] : MP3_SR_V25[srIdx]);
+                int br = ((ver == 3) ? MP3_BR_V1_L3[brIdx] : MP3_BR_V2_L3[brIdx]) * 1000;
+                int spf = (ver == 3) ? 1152 : 576;
+                int flen = ((ver == 3 ? 144 : 72) * br) / sr + pad;
+                if (flen < 4 || pos + flen > n) break;
+                frames++;
+                totalMs += (spf * 1000.0) / sr;
+                pos += flen;
+            }
+            return frames >= 2 ? (int) Math.round(totalMs) : -1;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
     /** Cuts the spoken answer short — «Трой, …» said over it. No «finished» callback follows. */
     public static void stopSay() {
         main.post(new Runnable() {
@@ -342,6 +428,7 @@ public final class UmpListener {
                 if (p == null) return;
                 player = null;
                 stopLevels();
+                releaseBoost();
                 try { p.stop(); } catch (Throwable ignored) { }
                 p.release();
                 muteUntil = 0;
@@ -351,12 +438,14 @@ public final class UmpListener {
 
     /** Plays the spoken answer (a local file); phrases heard meanwhile go out marked duringSpeech. */
     public static void say(final String file) {
-        muteUntil = System.currentTimeMillis() + 15000;   // until we know the real length
+        final int exactMs = mp3DurationMs(file);
+        muteUntil = System.currentTimeMillis() + (exactMs > 0 ? exactMs + 2000 : 15000);
         new Handler(Looper.getMainLooper()).post(new Runnable() {
             @Override public void run() {
                 try {
                     if (player != null) {
                         stopLevels();
+                        releaseBoost();
                         player.release();
                         player = null;
                     }
@@ -368,9 +457,11 @@ public final class UmpListener {
                     mp.setDataSource(file);
                     mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override public void onPrepared(MediaPlayer p) {
-                            muteUntil = System.currentTimeMillis() + Math.max(0, p.getDuration()) + 700;
+                            int durMs = exactMs > 0 ? exactMs : Math.max(0, p.getDuration());
+                            muteUntil = System.currentTimeMillis() + durMs + 700;
+                            attachBoost(p);
                             p.start();
-                            speechSafe(true, Math.max(0, p.getDuration()));
+                            speechSafe(true, durMs);
                             startLevels(p);
                         }
                     });
@@ -378,6 +469,7 @@ public final class UmpListener {
                         @Override public void onCompletion(MediaPlayer p) {
                             muteUntil = System.currentTimeMillis() + 500;
                             stopLevels();
+                            releaseBoost();
                             speechSafe(false, 0);
                             p.release();
                             if (player == p) player = null;
@@ -388,6 +480,7 @@ public final class UmpListener {
                             note("HAIKU say: error " + what + "/" + extra);
                             muteUntil = 0;
                             stopLevels();
+                            releaseBoost();
                             speechSafe(false, 0);
                             p.release();
                             if (player == p) player = null;

@@ -15,6 +15,14 @@ Item {
     // Real artwork URL (poster/backdrop/still). When it loads it fades in over the gradient; the
     // gradient stays as the loading/fallback layer (empty url or load error -> gradient only).
     property string posterUrl: ""
+    property var fallbackUrls: []
+    property var _failedUrls: []
+    readonly property string effectivePosterUrl: {
+        if (posterUrl !== "" && !_failedUrls.includes(posterUrl)) return posterUrl
+        for (const url of fallbackUrls)
+            if (url && !_failedUrls.includes(url)) return url
+        return ""
+    }
     // Crop anchor for PreserveAspectCrop. Wide (16:9) surfaces showing a PORTRAIT poster crop away
     // the top+bottom; centered that means torsos («вид на животы»). cropTop anchors the crop to the
     // image top, where a poster's faces/composition live. Irrelevant when the art matches the aspect.
@@ -43,7 +51,7 @@ Item {
     // c0→c1 gradient, a round light leak of c1, a radial vignette — computed in C++ and batched by the renderer.
     ArtGradient {
         anchors.fill: parent
-        visible: art.posterUrl === "" || poster.status !== Image.Ready
+        visible: poster.status !== Image.Ready
         c0: art.c0
         c1: art.c1
         angle: art.angle
@@ -66,7 +74,8 @@ Item {
     // and would otherwise stay on the gradient forever. We retry a couple of times
     // with a cache-busting suffix (TMDB/umedia CDNs ignore the extra query param).
     property int _retry: 0
-    onPosterUrlChanged: art._retry = 0
+    onPosterUrlChanged: _failedUrls = []
+    onEffectivePosterUrlChanged: { retryTimer.stop(); _retry = 0 }
 
     // real artwork (loads async, cached); covers the gradient once ready, gradient is the fallback
     Image {
@@ -81,8 +90,8 @@ Item {
         // over http, TMDB images through the TMDB relay's image route. Done here, at the single point
         // every cover passes through, rather than in each of the bindings that feed posterUrl.
         // Online this is a no-op: _src is posterUrl unchanged.
-        readonly property string _src: UmediaDirect.active ? UmediaDirect.directPoster(art.posterUrl)
-                                                           : art.posterUrl
+        readonly property string _src: UmediaDirect.active ? UmediaDirect.directPoster(art.effectivePosterUrl)
+                                                           : art.effectivePosterUrl
         source: _src === "" ? ""
               : (art._retry > 0
                  ? _src + (_src.indexOf("?") >= 0 ? "&" : "?") + "_r=" + art._retry
@@ -102,7 +111,8 @@ Item {
         onStatusChanged: {
             if (status === Image.Error) {
                 if (art._retry < 2) retryTimer.start()
-                else art.loadFailed()          // retries exhausted → let the parent try an alternate source
+                else if (art.fallbackUrls.length > 0) art._failedUrls = art._failedUrls.concat(art.effectivePosterUrl)
+                else art.loadFailed()
             }
         }
     }

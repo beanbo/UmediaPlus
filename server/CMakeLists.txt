@@ -36,6 +36,7 @@ endif()
 # in its default include/lib paths; elsewhere use a found ZLIB, or build without (UMP_NO_ZLIB: a
 # compressed body is then simply unreadable, as before).
 if(MINGW)
+    target_compile_options(ump_server PRIVATE -Wa,-mbig-obj)
     target_link_libraries(ump_server PRIVATE z)
 else()
     find_package(ZLIB QUIET)

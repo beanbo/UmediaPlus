@@ -79,7 +79,11 @@
 #include "Wanted.h"
 #include "UmediaMatch.h"
 #include "Weather.h"
+#include "Lyrics.h"
+#include "Recognize.h"
 #include "AgeRatings.h"
+#include "RecMetaStore.h"
+#include "Recommendations.h"
 #include "KidsAsk.h"
 #include "KidsPlayback.h"
 #include "KidsList.h"
@@ -88,6 +92,7 @@
 
 
 #include <optional>
+#include <deque>
 #include <string>
 #include <vector>
 #include <list>
@@ -3391,7 +3396,14 @@ int main(int argc, char **argv) {
     ageOpts.cachePath = (gwCacheRoot() / "age_ratings.json").string();
     if (const char *v = std::getenv("UMP_AGE_RATINGS_PACE_MS")) { try { ageOpts.paceMs = std::max(0, std::stoi(v)); } catch (...) {} }   // tests: 0
     umpgw::AgeRatingStore ageRatings(ageOpts, tmdbRelay.empty() ? (tmdb->enabled() ? tmdb.get() : nullptr) : &relayTmdb);
-    memMark("episode meta + age ratings");
+    // Recommendation features (server/RecMetaStore.h): TMDB collaborative graph, keywords, credits and
+    // franchise collections cached to rec_meta.json. Silent no-op when TMDB is not configured;
+    // hybrid engine degrades cleanly to local signals.
+    umpgw::RecMetaStore::Options recMetaOpts;
+    recMetaOpts.cachePath = (gwCacheRoot() / "rec_meta.json").string();
+    if (const char *v = std::getenv("UMP_REC_META_PACE_MS")) { try { recMetaOpts.paceMs = std::max(0, std::stoi(v)); } catch (...) {} }
+    umpgw::RecMetaStore recMeta(recMetaOpts, tmdbRelay.empty() ? (tmdb->enabled() ? tmdb.get() : nullptr) : &relayTmdb);
+    memMark("episode meta + age ratings + rec meta");
     // How long /api/umedia/series may wait for the season the user just opened. The umedia browse it
     // does anyway takes 0.5–2.5 s and runs in parallel, so this rarely adds anything visible.
     const int epMetaBudgetMs = [] {
@@ -4431,6 +4443,484 @@ int main(int argc, char **argv) {
         return out;
     });
     if (umediaCatalogMode) ageRatings.start();
+
+    // ---- Hybrid recommendation pool & viewer state (server/Recommendations.h + RecMetaStore.h) --------
+    // Expands the candidate pool from the snapshot video titles to include quality-screened
+    // playable Umedia series from series_index.json (cached once per seriesIdx swap) and recovers metadata
+    // for off-catalog watched titles (search-opened series, WatchSessions, direct CDN movie URLs).
+    struct SeriesPoolSnap {
+        std::weak_ptr<const SeriesIdxSnap> sourceIdx;
+        uint64_t rev = 0;
+        std::vector<umpgw::RecItem> items;                                // quality-screened playable candidates
+        std::unordered_map<std::string, size_t> byId;                     // ref -> index in items
+        std::unordered_map<std::string, umpgw::RecItem> allByCatKey;      // every crawled series by cat_id (history recovery)
+    };
+    std::mutex seriesPoolMu;
+    std::shared_ptr<const SeriesPoolSnap> seriesPoolCached = std::make_shared<SeriesPoolSnap>();
+    std::atomic<uint64_t> seriesPoolSeq{0};
+
+    // Compact lookup of IMDb chart items by tconst (genres/year/rating for off-catalog watched movies
+    // even before RecMetaStore finishes warming up from TMDB).
+    std::unordered_map<std::string, const ump::ImdbChartItem *> chartItemByTc;
+    for (const auto &ch : imdbData.charts())
+        for (const auto &ci : ch.items)
+            if (!ci.tconst.empty()) chartItemByTc.try_emplace(ci.tconst, &ci);
+    std::unordered_map<std::string, size_t> imdbSeriesRowByTc;
+    for (size_t i = 0; i < imdbSeriesIdx.size(); ++i)
+        imdbSeriesRowByTc.try_emplace(std::string(imdbSeriesIdx.at(i).tconst), i);
+
+    auto getSeriesPool = [&]() -> std::shared_ptr<const SeriesPoolSnap> {
+        const auto curIdx = seriesIdxNow();
+        {
+            std::lock_guard<std::mutex> lk(seriesPoolMu);
+            if (seriesPoolCached && seriesPoolCached->sourceIdx.lock() == curIdx && (curIdx->v.empty() || seriesPoolCached->rev > 0))
+                return seriesPoolCached;
+        }
+        auto built = std::make_shared<SeriesPoolSnap>();
+        built->sourceIdx = curIdx;
+        built->rev = seriesPoolSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+        built->allByCatKey.reserve(curIdx->v.size());
+        for (const auto &entry : curIdx->v) {
+            const json o = entry.obj();
+            if (!o.is_object()) continue;
+            umpgw::RecItem it;
+            it.id = o.value("ref", std::string());
+            if (it.id.empty()) continue;
+            it.title = o.value("title", std::string());
+            it.origTitle = o.value("origTitle", std::string());
+            it.year = o.value("year", 0);
+            it.poster = o.value("poster", std::string());
+            it.country = o.value("country", std::string());
+            it.type = "series";
+            it.available = true;
+            it.fromSeriesIndex = true;
+            if (o.contains("genres") && o["genres"].is_string())
+                it.genres = umpgw::splitGenreCsv(o["genres"].get<std::string>());
+            it.catKey = umpgw::recCatIdKey(it.id);
+
+            // Resolve IMDb tconst + rating/votes locally (zero network).
+            std::string tc = tconstResolver.forTitle(it.title, it.origTitle, it.year, it.country);
+            if (!umpgw::isTconst(tc)) {
+                if (auto r = imdbData.lookup(it.title, it.origTitle, it.year)) {
+                    tc = r->tconst;
+                    it.imdb = r->rating;
+                    it.votes = static_cast<double>(r->votes);
+                }
+            }
+            if (umpgw::isTconst(tc)) {
+                it.tconst = tc;
+                if (it.imdb <= 0.0) {
+                    if (auto r = imdbData.ratingByTconst(tc)) {
+                        it.imdb = r->rating;
+                        it.votes = static_cast<double>(r->votes);
+                    }
+                }
+                if (auto sr = imdbSeriesRowByTc.find(tc); sr != imdbSeriesRowByTc.end()) {
+                    const auto v = imdbSeriesIdx.at(sr->second);
+                    if (it.imdb <= 0.0 && v.rating > 0.0) it.imdb = v.rating;
+                    if (it.genres.empty() && !v.genres.empty())
+                        it.genres = umpgw::splitGenreCsv(std::string(v.genres));
+                    if (it.origTitle.empty() && !v.orig.empty()) it.origTitle = std::string(v.orig);
+                }
+            }
+            umpgw::finalizeItemKeys(it);
+
+            if (!it.catKey.empty()) built->allByCatKey.try_emplace(it.catKey, it);
+            // Candidate pool quality screen: must have poster, cat_id, genres, and solid IMDb signal.
+            const bool qualityOk = !it.poster.empty() && !it.title.empty() && !it.catKey.empty() && !it.genres.empty()
+                                && ((it.imdb >= 6.5 && it.votes >= 1500.0) || (it.imdb >= 7.2 && it.votes == 0.0));
+            if (qualityOk) built->items.push_back(std::move(it));
+        }
+        std::sort(built->items.begin(), built->items.end(), [](const umpgw::RecItem &a, const umpgw::RecItem &b) {
+            const double sa = umpgw::recBayesImdb(a.imdb, a.votes) + std::log10(a.votes + 10.0) * 0.12;
+            const double sb = umpgw::recBayesImdb(b.imdb, b.votes) + std::log10(b.votes + 10.0) * 0.12;
+            if (std::abs(sa - sb) > 1e-6) return sa > sb;
+            return a.id < b.id;
+        });
+        for (size_t i = 0; i < built->items.size(); ++i) built->byId.emplace(built->items[i].id, i);
+        std::lock_guard<std::mutex> lk(seriesPoolMu);
+        seriesPoolCached = built;
+        return built;
+    };
+
+    // Map a viewer profile name ("Зритель", "", registered id/name) to its ViewerLibrary storage key
+    // (mirrors syncViewerLibrary's mapping so the default viewer's watchlist and dismissals stored under "" are read).
+    auto libraryProfileOf = [&](const std::string &prof) -> std::string {
+        if (prof.empty()) return std::string();
+        {
+            std::lock_guard<std::mutex> lk(profilesMutex);
+            for (const auto &p : profiles) {
+                if (!p.is_object()) continue;
+                if (p.value("id", std::string()) == prof || p.value("name", std::string()) == prof)
+                    return p.value("id", std::string());
+            }
+        }
+        if (prof == "Зритель") return std::string();
+        return prof;
+    };
+
+    struct CollectedViewerState {
+        std::vector<umpgw::ViewerSignal> signals;
+        std::set<std::string> excludeIds;
+        std::set<std::string> excludeTconsts;
+        std::set<std::string> excludeCatKeys;
+    };
+
+    auto resolveHistoryItem = [&](const std::string &id, const json &titles,
+                                  const SeriesPoolSnap &pool,
+                                  const umpgw::RecFeatureSnapshot *meta,
+                                  const std::string &hintTitle, const std::string &hintImdb,
+                                  int hintYear, const std::string &hintType) -> umpgw::RecItem {
+        umpgw::RecItem it;
+        bool fromCatalog = false;
+        if (titles.is_object() && titles.contains(id) && titles[id].is_object()) {
+            it = umpgw::recItemFromCatalogJson(id, titles[id], meta);
+            fromCatalog = true;
+        }
+        const std::string ck = umpgw::recCatIdKey(id);
+        if (!fromCatalog && !ck.empty()) {
+            if (auto si = pool.allByCatKey.find(ck); si != pool.allByCatKey.end()) {
+                it = si->second;
+                it.id = id;
+                it.fromSeriesIndex = false;
+            }
+        }
+        if (it.id.empty()) it.id = id;
+        if (it.catKey.empty()) it.catKey = ck;
+
+        // Direct CDN movie URL hint (".../Фантастика/Я, робот 2004 HD 720p FD.mkv").
+        if (it.title.empty()) {
+            const auto cdn = umpgw::parseCdnFilmHint(id);
+            if (cdn.valid()) {
+                it.title = cdn.title;
+                if (it.year <= 0) it.year = cdn.year;
+                if (!cdn.genre.empty()) umpgw::addUniqueGenre(it.genres, cdn.genre);
+                if (it.type.empty()) it.type = "movie";
+            }
+        }
+        // Merge hints from WatchSessions & ProgressImdbIds.
+        if (it.title.empty() && !hintTitle.empty()) it.title = hintTitle;
+        if (it.year <= 0 && hintYear > 0) it.year = hintYear;
+        if (it.type.empty() && !hintType.empty()) it.type = hintType;
+        if (it.tconst.empty() && umpgw::isTconst(hintImdb)) it.tconst = hintImdb;
+        if (it.tconst.empty()) {
+            const std::string pTc = progressImdb.get(id);
+            if (umpgw::isTconst(pTc)) it.tconst = pTc;
+        }
+        if (it.tconst.empty() && id.rfind("imdb_tt", 0) == 0) it.tconst = id.substr(5);
+        if (it.tconst.empty() && !it.title.empty()) {
+            if (it.type == "series") {
+                const std::string tc = tconstResolver.forTitle(it.title, it.origTitle, it.year, it.country);
+                if (umpgw::isTconst(tc)) it.tconst = tc;
+            }
+            if (it.tconst.empty() && it.year > 0) {
+                if (auto r = imdbData.lookup(it.title, it.origTitle, it.year)) {
+                    it.tconst = r->tconst;
+                    if (it.imdb <= 0.0) { it.imdb = r->rating; it.votes = static_cast<double>(r->votes); }
+                }
+            }
+        }
+        // If we resolved a tconst whose canonical imdb_<tc> card lives in catalog, enrich from it.
+        if (!fromCatalog && !it.tconst.empty() && titles.is_object()) {
+            const std::string cid = "imdb_" + it.tconst;
+            if (titles.contains(cid) && titles[cid].is_object()) {
+                const umpgw::RecItem c = umpgw::recItemFromCatalogJson(cid, titles[cid], meta);
+                if (it.title.empty()) it.title = c.title;
+                if (it.origTitle.empty()) it.origTitle = c.origTitle;
+                if (it.year <= 0) it.year = c.year;
+                if (it.type.empty()) it.type = c.type;
+                if (it.imdb <= 0.0) { it.imdb = c.imdb; it.votes = c.votes; }
+                for (const auto &g : c.genres) umpgw::addUniqueGenre(it.genres, g);
+            }
+        }
+        // Fill genres/year/title from local IMDb charts or IMDb series index if still missing.
+        if (!it.tconst.empty()) {
+            if (auto ci = chartItemByTc.find(it.tconst); ci != chartItemByTc.end()) {
+                if (it.title.empty()) it.title = ci->second->title;
+                if (it.origTitle.empty()) it.origTitle = ci->second->orig;
+                if (it.year <= 0) it.year = ci->second->year;
+                if (it.type.empty()) it.type = ci->second->type;
+                if (it.imdb <= 0.0) { it.imdb = ci->second->rating; it.votes = static_cast<double>(ci->second->votes); }
+                for (const auto &g : ci->second->genres) umpgw::addUniqueGenre(it.genres, g);
+            }
+            if (auto sr = imdbSeriesRowByTc.find(it.tconst); sr != imdbSeriesRowByTc.end()) {
+                const auto v = imdbSeriesIdx.at(sr->second);
+                if (it.title.empty()) it.title = std::string(v.title);
+                if (it.origTitle.empty()) it.origTitle = std::string(v.orig);
+                if (it.year <= 0) it.year = v.year;
+                if (it.type.empty()) it.type = "series";
+                if (it.imdb <= 0.0) it.imdb = v.rating;
+                if (!v.genres.empty())
+                    for (const auto &g : umpgw::splitGenreCsv(std::string(v.genres)))
+                        umpgw::addUniqueGenre(it.genres, g);
+            }
+        }
+        umpgw::finalizeItemKeys(it);
+        umpgw::applyTmdbFeatures(it, meta);
+        return it;
+    };
+
+    auto collectViewerState = [&](const std::string &prof, const json &titles,
+                                  const SeriesPoolSnap &pool,
+                                  const umpgw::RecFeatureSnapshot *meta) -> CollectedViewerState {
+        CollectedViewerState st;
+        const long long now = nowMs();
+
+        struct Agg {
+            std::string repId;
+            std::set<std::string> rawIds;
+            std::set<std::pair<int, int>> touchedEps;
+            std::set<std::pair<int, int>> finishedEps;
+            double maxProgress = 0.0;
+            long long latestMs = 0;
+            long long watchedMs = 0;
+            bool isSeriesHint = false;
+            std::string hintTitle, hintImdb, hintType;
+            int hintYear = 0;
+        };
+        std::map<std::string, Agg> byKey;
+        auto isNonVideoId = [&](const std::string &id) {
+            if (id.empty() || id.rfind("ytv_", 0) == 0 || id.rfind("ytm_", 0) == 0) return true;
+            if (titles.is_object() && titles.contains(id) && titles[id].is_object()
+                && umpgw::isAudioSource(titles[id].value("source", std::string()))) return true;
+            return false;
+        };
+        auto canonicalBucket = [&](const std::string &id, const std::string &hintImdb) -> std::string {
+            std::string tc = umpgw::isTconst(hintImdb) ? hintImdb : std::string();
+            if (tc.empty() && id.rfind("imdb_tt", 0) == 0) tc = id.substr(5);
+            if (tc.empty() && titles.is_object() && titles.contains(id) && titles[id].is_object())
+                tc = titles[id].value("imdbId", std::string());
+            if (tc.empty()) tc = progressImdb.get(id);
+            if (umpgw::isTconst(tc)) return "tc:" + tc;
+            const std::string ck = umpgw::recCatIdKey(id);
+            if (!ck.empty()) {
+                if (auto si = pool.allByCatKey.find(ck); si != pool.allByCatKey.end() && umpgw::isTconst(si->second.tconst))
+                    return "tc:" + si->second.tconst;
+                return "cat:" + ck;
+            }
+            return "id:" + id;
+        };
+
+        // 1. ProgressStore (ALL records for this profile, never truncated at 24/48).
+        for (const auto &p : recentProgress(-1, prof)) {
+            if (isNonVideoId(p.id)) continue;
+            const std::string bk = canonicalBucket(p.id, std::string());
+            Agg &a = byKey[bk];
+            if (a.repId.empty()) a.repId = p.id;
+            a.rawIds.insert(p.id);
+            a.touchedEps.emplace(p.s, p.e);
+            if (p.s > 0 || p.e > 0) a.isSeriesHint = true;
+            a.maxProgress = std::max(a.maxProgress, p.progress);
+            const long long stamp = p.updatedMs > 0
+                ? p.updatedMs
+                : progressStamps.get(umpgw::progressKey(p.id, p.s, p.e, p.dub, p.profile));
+            if (stamp > a.latestMs) { a.latestMs = stamp; a.repId = p.id; }
+            if (umpgw::ProgressFinished::watchedAt(p.positionMs, p.durationMs))
+                a.finishedEps.emplace(p.s, p.e);
+        }
+
+        // 2. ProgressFinished (catches movies watched to the end even if later reopened at 5%).
+        const json finArr = progressFinished.list(prof);
+        if (finArr.is_array()) {
+            for (const auto &f : finArr) {
+                if (!f.is_object()) continue;
+                const std::string id = f.value("id", std::string());
+                if (isNonVideoId(id)) continue;
+                const std::string bk = canonicalBucket(id, std::string());
+                Agg &a = byKey[bk];
+                if (a.repId.empty()) a.repId = id;
+                a.rawIds.insert(id);
+                const int s = f.value("s", 0), e = f.value("e", 0);
+                a.touchedEps.emplace(s, e);
+                a.finishedEps.emplace(s, e);
+                if (s > 0 || e > 0) a.isSeriesHint = true;
+                const long long fm = f.value("finishedMs", 0LL);
+                if (fm > a.latestMs) a.latestMs = fm;
+            }
+        }
+
+        // 3. WatchSessions (true watch duration + title/imdb/year metadata for off-catalog searches).
+        const json sessArr = watchSessions.list(0, std::numeric_limits<long long>::max(), prof);
+        if (sessArr.is_array()) {
+            for (const auto &r : sessArr) {
+                if (!r.is_object()) continue;
+                const std::string id = r.value("id", std::string());
+                if (isNonVideoId(id)) continue;
+                const std::string himdb = r.value("imdbId", std::string());
+                const std::string bk = canonicalBucket(id, himdb);
+                Agg &a = byKey[bk];
+                if (a.repId.empty()) a.repId = id;
+                a.rawIds.insert(id);
+                a.watchedMs += std::max(0LL, r.value("watchedMs", 0LL));
+                const int s = r.value("s", 0), e = r.value("e", 0);
+                a.touchedEps.emplace(s, e);
+                if (r.value("watched", false)) a.finishedEps.emplace(s, e);
+                if (s > 0 || e > 0 || r.value("type", std::string()) == "series") a.isSeriesHint = true;
+                const long long endMs = r.value("endMs", 0LL);
+                if (endMs > a.latestMs) a.latestMs = endMs;
+                if (a.hintTitle.empty()) a.hintTitle = r.value("title", std::string());
+                if (a.hintImdb.empty() && umpgw::isTconst(himdb)) a.hintImdb = himdb;
+                if (a.hintYear <= 0) a.hintYear = r.value("year", 0);
+                if (a.hintType.empty()) a.hintType = r.value("type", std::string());
+            }
+        }
+
+        // 4. Resolve each aggregated history title and compute its engagement signal.
+        for (const auto &[bk, a] : byKey) {
+            (void)bk;
+            umpgw::RecItem item = resolveHistoryItem(a.repId, titles, pool, meta,
+                                                     a.hintTitle, a.hintImdb, a.hintYear,
+                                                     a.hintType.empty() ? (a.isSeriesHint ? "series" : "") : a.hintType);
+            for (const auto &rid : a.rawIds) {
+                st.excludeIds.insert(rid);
+                if (const std::string ck = umpgw::recCatIdKey(rid); !ck.empty()) st.excludeCatKeys.insert(ck);
+            }
+            if (!item.id.empty()) st.excludeIds.insert(item.id);
+            if (!item.tconst.empty()) {
+                st.excludeTconsts.insert(item.tconst);
+                st.excludeIds.insert("imdb_" + item.tconst);
+            }
+            if (!item.catKey.empty()) st.excludeCatKeys.insert(item.catKey);
+
+            const bool isSeries = (item.type == "series") || a.isSeriesHint;
+            if (item.type.empty()) item.type = isSeries ? "series" : "movie";
+            const auto v = umpgw::scoreHistoryEngagement(
+                isSeries, static_cast<int>(a.touchedEps.size()), static_cast<int>(a.finishedEps.size()),
+                a.maxProgress, a.watchedMs, a.latestMs, now);
+            if (std::abs(v.weight) > 1e-6 || v.canSeedBecause) {
+                st.signals.push_back(umpgw::ViewerSignal{
+                    std::move(item), v.weight, a.latestMs, v.canSeedBecause, v.strongSeed, false, false
+                });
+            }
+        }
+
+        // 5. Watchlist (+0.55 explicit interest signal; NOT excluded from discovery) & Dismissed (-0.85 + hard exclude).
+        const std::string libProf = libraryProfileOf(prof);
+        for (const auto &wid : viewerLibrary.watchlistIds(libProf)) {
+            if (isNonVideoId(wid)) continue;
+            umpgw::RecItem item = resolveHistoryItem(wid, titles, pool, meta, "", "", 0, "");
+            if (!item.genres.empty() || item.tmdbId > 0)
+                st.signals.push_back(umpgw::ViewerSignal{std::move(item), 0.55, 0, false, false, true, false});
+        }
+        for (const auto &did : viewerLibrary.dismissed(libProf)) {
+            if (isNonVideoId(did)) continue;
+            umpgw::RecItem item = resolveHistoryItem(did, titles, pool, meta, "", "", 0, "");
+            st.excludeIds.insert(did);
+            if (!item.tconst.empty()) {
+                st.excludeTconsts.insert(item.tconst);
+                st.excludeIds.insert("imdb_" + item.tconst);
+            }
+            if (!item.catKey.empty()) st.excludeCatKeys.insert(item.catKey);
+            if (!item.genres.empty() || item.tmdbId > 0)
+                st.signals.push_back(umpgw::ViewerSignal{std::move(item), -0.85, 0, false, false, false, true});
+        }
+
+        return st;
+    };
+
+    // Unified viewer feed builder shared by /api/catalog, /api/rows, and /api/recommendations so all
+    // endpoints agree on shelf dedup and every injected series_index card exists in /api/catalog's titles.
+    struct BuiltViewerFeed {
+        umpgw::ViewerFeedResult feed;
+        json extraTitles = json::object();
+    };
+    auto buildFeedForViewer = [&](const json &titles, const json &staticRows,
+                                  const std::string &prof, uint64_t seed,
+                                  int maxAge, bool composeHome) -> BuiltViewerFeed {
+        BuiltViewerFeed out;
+        const auto pool = getSeriesPool();
+        const auto metaSnap = recMeta.snapshot();
+        const CollectedViewerState st = collectViewerState(prof, titles, *pool, metaSnap.get());
+
+        // Filter series_index pool by parental age cap when one is active.
+        std::vector<umpgw::RecItem> eligiblePool;
+        if (maxAge >= std::numeric_limits<int>::max()) {
+            eligiblePool = pool->items;
+        } else {
+            eligiblePool.reserve(pool->items.size());
+            for (const auto &it : pool->items) {
+                const int age = !it.tconst.empty() ? ageRatings.ageOfTc(it.tconst) : -1;
+                if (age >= 0 && age <= maxAge) eligiblePool.push_back(it);
+            }
+        }
+
+        out.feed = umpgw::composeViewerFeed(
+            titles, staticRows, eligiblePool, metaSnap.get(),
+            st.signals, st.excludeIds, st.excludeTconsts, st.excludeCatKeys,
+            seed, composeHome);
+
+        // Project ONLY the ~20-50 series_index cards that landed on a shelf into extraTitles.
+        for (const auto &sid : out.feed.injectedSeriesIds) {
+            if (titles.is_object() && titles.contains(sid)) continue;
+            auto it = pool->byId.find(sid);
+            if (it == pool->byId.end()) continue;
+            const umpgw::RecItem &ri = pool->items[it->second];
+            const int age = !ri.tconst.empty() ? ageRatings.ageOfTc(ri.tconst) : -1;
+            out.extraTitles[sid] = umpgw::recSeriesCardJson(ri, age);
+        }
+        return out;
+    };
+
+    // Priority TMDB enrichment source for RecMetaStore:
+    //   1) Watched history & watchlist tconsts (so the viewer's own seeds get TMDB graph edges first!)
+    //   2) Playable video catalog titles
+    //   3) Top 250 highest-rated playable series_index titles
+    recMeta.setSource([&] {
+        std::vector<umpgw::RecMetaStore::Want> out;
+        std::unordered_set<std::string> seen;
+        auto push = [&](const std::string &tc, bool tv) {
+            if (umpgw::isTconst(tc) && seen.insert(tc).second) out.push_back({tc, tv});
+        };
+        const auto sp = getSnap();
+        const json noObj = json::object();
+        const json &titles = (sp && sp->parsed.is_object() && sp->parsed.contains("titles") && sp->parsed["titles"].is_object())
+                           ? sp->parsed["titles"] : noObj;
+        const auto pool = getSeriesPool();
+
+        std::unordered_set<std::string> seenRawIds;
+        for (const auto &p : progress.recent(-1, std::string())) {
+            if (p.id.rfind("ytv_", 0) == 0 || p.id.rfind("ytm_", 0) == 0) continue;
+            if (!seenRawIds.insert(p.id).second) continue;
+            const bool tv = (p.s > 0 || p.e > 0);
+            const umpgw::RecItem ri = resolveHistoryItem(p.id, titles, *pool, nullptr, "", "", 0, tv ? "series" : "");
+            if (umpgw::isTconst(ri.tconst)) push(ri.tconst, ri.type == "series" || tv);
+        }
+        const json allSess = watchSessions.list(0, std::numeric_limits<long long>::max(), std::string());
+        if (allSess.is_array()) {
+            for (const auto &r : allSess) {
+                if (!r.is_object()) continue;
+                const std::string id = r.value("id", std::string());
+                if (id.rfind("ytv_", 0) == 0 || id.rfind("ytm_", 0) == 0) continue;
+                const umpgw::RecItem ri = resolveHistoryItem(id, titles, *pool, nullptr,
+                    r.value("title", std::string()), r.value("imdbId", std::string()),
+                    r.value("year", 0), r.value("type", std::string()));
+                if (umpgw::isTconst(ri.tconst)) push(ri.tconst, ri.type == "series");
+            }
+        }
+        for (const auto &wid : viewerLibrary.watchlistIds(std::string())) {
+            const umpgw::RecItem ri = resolveHistoryItem(wid, titles, *pool, nullptr, "", "", 0, "");
+            if (umpgw::isTconst(ri.tconst)) push(ri.tconst, ri.type == "series");
+        }
+
+        for (const auto &[id, t] : titles.items()) {
+            if (!t.is_object() || !t.value("available", false)) continue;
+            if (umpgw::isAudioSource(t.value("source", std::string()))) continue;
+            const bool tv = t.value("type", std::string()) == "series";
+            std::string tc = t.value("imdbId", std::string());
+            if (!umpgw::isTconst(tc) && id.rfind("imdb_tt", 0) == 0) tc = id.substr(5);
+            if (!umpgw::isTconst(tc) && tv) tc = tconstForCatalogTitle(tconstResolver, id, t, sp->idToRef);
+            if (umpgw::isTconst(tc)) push(tc, tv);
+        }
+
+        size_t addedPool = 0;
+        for (const auto &ri : pool->items) {
+            if (addedPool >= 250) break;
+            if (!umpgw::isTconst(ri.tconst)) continue;
+            if (seen.insert(ri.tconst).second) { out.push_back({ri.tconst, true}); ++addedPool; }
+        }
+        return out;
+    });
+    if (umediaCatalogMode) recMeta.start();
 
     // ---- umedia film matcher (server/UmediaMatch.h) ---------------------------------------------------
     // The build asks umedia's live search about UMP_IMDB_RESOLVE chart films (10) and no more — every other
@@ -5628,6 +6118,7 @@ int main(int argc, char **argv) {
             {"hddKeepWarm", hddKeepWarm.describe()},
             {"mediaDirectory", mediaDirectory.status()},
             {"ageRatings", ageRatings.stats()},
+            {"recMeta", recMeta.stats()},
             {"kidsDecisions", kidsList.size()},
             {"kidsMedia", [&] { const json m = kidsMedia.list(); return json{{"channels", m["channels"].size()}, {"songs", m["songs"].size()}}; }()},
         });
@@ -5641,16 +6132,24 @@ int main(int argc, char **argv) {
 
     server.Get("/api/rows", [&](const httplib::Request &req, httplib::Response &res) {
         if (umediaCatalogMode) {
-            // The same per-viewer, per-day shelves /api/catalog embeds (HomeFeed.h).
+            // The same per-viewer, per-day shelves /api/catalog embeds (Recommendations.h + HomeFeed.h).
             const auto sp = getSnap();
             const json &doc = sp->parsed;
             if (!doc.is_object() || !doc.contains("titles")) { sendError(res, "catalog not loaded", 503); return; }
             const std::string prof = req.has_param("profile") ? req.get_param_value("profile") : std::string();
-            std::set<std::string> touched;
-            for (const auto &p : progress.recent(1000, prof)) touched.insert(p.id);
             uint64_t seed = umpgw::feedSeed(prof, nowMs());
             if (req.has_param("feedSeed")) { try { seed = std::stoull(req.get_param_value("feedSeed")); } catch (...) {} }
-            sendJson(res, umpgw::composeHomeRows(doc["titles"], doc.value("homeRows", json::array()), touched, seed));
+            const auto kidsCap = kidsCapFor(req);
+            if (kidsCap) {
+                std::set<std::string> touched;
+                for (const auto &p : progress.recent(1000, prof)) touched.insert(p.id);
+                sendJson(res, umpgw::composeHomeRows(doc["titles"], doc.value("homeRows", json::array()), touched, seed));
+                return;
+            }
+            int maxAge = std::min(parentalCap(), profileCapFor(req));
+            if (req.has_param("maxAge")) { try { maxAge = std::min(maxAge, std::stoi(req.get_param_value("maxAge"))); } catch (...) {} }
+            const auto built = buildFeedForViewer(doc["titles"], doc.value("homeRows", json::array()), prof, seed, maxAge, /*composeHome=*/true);
+            sendJson(res, built.feed.homeRows);
             return;
         }
         if (!requireCatalog(res)) return;
@@ -5665,12 +6164,30 @@ int main(int argc, char **argv) {
 
     server.Get("/api/title", [&](const httplib::Request &req, httplib::Response &res) {
         if (!req.has_param("id")) { sendError(res, "missing query param: id", 400); return; }
+        const std::string qid = req.get_param_value("id");
         std::shared_ptr<const CatalogSnapshot> keepAlive;
         ump::Catalog *cat = resolveCatalog(res, keepAlive);
         if (!cat) return;
-        std::optional<ump::Title> t = cat->title(req.get_param_value("id"));
-        if (!t) { sendError(res, "title not found", 404); return; }
-        sendJson(res, toJson(*t));
+        std::optional<ump::Title> t = cat->title(qid);
+        if (t) { sendJson(res, toJson(*t)); return; }
+        // Playable series_index cards injected into /api/catalog are served here too for consistency.
+        if (umediaCatalogMode) {
+            const auto pool = getSeriesPool();
+            const std::string ck = umpgw::recCatIdKey(qid);
+            if (!ck.empty()) {
+                if (auto it = pool->allByCatKey.find(ck); it != pool->allByCatKey.end() && it->second.id == qid) {
+                    const int age = !it->second.tconst.empty() ? ageRatings.ageOfTc(it->second.tconst) : -1;
+                    json card = umpgw::recSeriesCardJson(it->second, age);
+                    const std::string host = req.get_header_value("Host");
+                    const std::string imghost = host.empty() ? std::string() : ("http://" + host);
+                    if (card.contains("poster") && card["poster"].is_string())
+                        card["poster"] = umpgw::replaceAllOnce(card["poster"].get<std::string>(), "__IMGHOST__", imghost);
+                    sendJson(res, card);
+                    return;
+                }
+            }
+        }
+        sendError(res, "title not found", 404);
     });
 
     // On-demand metadata enrichment (#8): given a catalog id, fetch TMDB tagline / cast / director /
@@ -5690,6 +6207,15 @@ int main(int argc, char **argv) {
                     tconst = titles[id].value("imdbId", std::string());
                     type = titles[id].value("type", std::string());
                 }
+            }
+            if (tconst.empty() && umediaCatalogMode) {
+                const auto pool = getSeriesPool();
+                const std::string ck = umpgw::recCatIdKey(id);
+                if (!ck.empty())
+                    if (auto it = pool->allByCatKey.find(ck); it != pool->allByCatKey.end()) {
+                        tconst = it->second.tconst;
+                        type = "series";
+                    }
             }
         }
         if (tconst.empty()) { sendError(res, "title not found or has no IMDb id to enrich by", 404); return; }
@@ -6098,6 +6624,84 @@ int main(int argc, char **argv) {
     umpgw::registerWeatherRoutes(server, weatherMonth,
                                  [](httplib::Response &res, const json &j, int st) { sendJson(res, j, st); });
 
+    // ---- synchronized lyrics (LRCLIB, server/Lyrics.h) ----------------------------------------------
+    static umpgw::CurlHttpClient lyricsHttp("C:/Windows/System32/curl.exe", {}, 15);
+    static umpgw::LyricsService lyricsSvc(lyricsHttp);
+    umpgw::registerLyricsRoutes(server, lyricsSvc,
+                                [](httplib::Response &res, const json &j, int st) { sendJson(res, j, st); });
+
+    // ---- digital-stream song recognition (Shazam via tools/recognize_song.py, server/Recognize.h) ----
+    const std::string recognizeScript = [] {
+        if (const char *p = std::getenv("UMP_RECOGNIZE_SCRIPT"); p && *p) return std::string(p);
+        for (const char *c : { "tools/recognize_song.py", "../tools/recognize_song.py",
+                               "../../tools/recognize_song.py" }) {
+            std::error_code ec;
+            if (std::filesystem::exists(c, ec)) return std::filesystem::absolute(c, ec).string();
+        }
+        return std::string();
+    }();
+    const bool recognizeViaPrepare = recognizeScript.empty() && !prepareScript.empty();
+    const std::string effectiveRecognizeScript = recognizeViaPrepare ? prepareScript : recognizeScript;
+    umpgw::RecognizeService recognizeSvc(
+        [&](const std::string &src, long long posMs, const std::string &ua,
+            const std::string &referer, int audioTrack) -> umpgw::RecJson {
+            if (effectiveRecognizeScript.empty() || pythonExe.empty()) {
+                return {{"ok", false}, {"error", "Распознавание треков не настроено (запустите Enable-Preparation.cmd в папке шлюза)"}};
+            }
+            std::vector<std::string> args{effectiveRecognizeScript};
+            if (recognizeViaPrepare) args.emplace_back("--recognize");
+            args.emplace_back("--src"); args.emplace_back(src);
+            args.emplace_back("--pos-ms"); args.emplace_back(std::to_string(posMs));
+            args.emplace_back("--audio-track"); args.emplace_back(std::to_string(audioTrack));
+            if (!ua.empty())      { args.emplace_back("--ua"); args.emplace_back(ua); }
+            if (!referer.empty()) { args.emplace_back("--referer"); args.emplace_back(referer); }
+            std::vector<std::string> env;
+            if (!pythonPath.empty()) env.push_back("PYTHONPATH=" + pythonPath);
+            std::string captured;
+            const int rc = ump::runProcess(pythonExe, args, [&](const std::string &line) {
+                captured += line;
+                captured += '\n';
+            }, /*lowPriority=*/false, env, /*stallMs=*/28000, /*utf8Args=*/true);
+            if (rc == ump::kStalledExitCode)
+                return {{"ok", false}, {"error", "Распознавание заняло слишком много времени"}};
+            auto parsed = umpgw::parseRecognizeOutput(captured);
+            if (parsed.is_object()) return parsed;
+            return {{"ok", false}, {"error", "Не удалось разобрать ответ распознавателя (код " + std::to_string(rc) + ")"}};
+        },
+        localMediaDir,
+        preparedDir,
+        [&](const std::string &id, int s, int e) -> std::string {
+            const std::string key = id + ":" + std::to_string(s) + ":" + std::to_string(e);
+            if (std::string pf = prepared.readyFile(key); !pf.empty())
+                return (std::filesystem::path(preparedDir) / pf).string();
+            if (std::string cf = rawCache.doneFile(key); !cf.empty())
+                return (std::filesystem::path(rawCacheDir) / cf).string();
+            return {};
+        },
+        [&](const std::string &query) -> umpgw::MusicMatch {
+            if (!ytmusic->enabled() || query.empty()) return {};
+            const YtmSearchAnswer a = ytmSearchAnswer(query, "song", 5);
+            if (a.status != 200 || !a.body.is_object() || !a.body.contains("items") || !a.body["items"].is_array())
+                return {};
+            for (const auto &it : a.body["items"]) {
+                if (!it.is_object()) continue;
+                const std::string ref = it.value("ref", std::string());
+                if (ref.empty()) continue;
+                std::string title = it.value("title", std::string());
+                const std::string artist = it.value("artist", std::string());
+                if (!artist.empty() && !title.empty()) title = artist + " — " + title;
+                return {ref, title, it.value("poster", std::string())};
+            }
+            return {};
+        });
+    umpgw::registerRecognizeRoutes(server, recognizeSvc,
+                                   [](httplib::Response &res, const json &j, int st) { sendJson(res, j, st); });
+    std::cout << "Song recognition: "
+              << (effectiveRecognizeScript.empty() || pythonExe.empty()
+                      ? std::string("OFF (needs Enable-Preparation.cmd with PyAV + shazamio)")
+                      : "ON via " + effectiveRecognizeScript + (recognizeViaPrepare ? " --recognize" : ""))
+              << std::endl;
+
     // ---- raw catalog (for the thin client to pull over LAN) -----------------
     // The composed answer, remembered (perf 03.11.2026, G1): the same TV asks again on every start and
     // every return to the foreground, and composing it — the copy of the document, the age stamps, the
@@ -6167,6 +6771,13 @@ int main(int argc, char **argv) {
             key += '\n'; key += std::to_string(seed);
             key += '\n'; key += std::to_string(ageRatings.revision());
             if (kidsCap) key += "/"+std::to_string(kidsPlayback.revision());
+            else {
+                key += '/'; key += std::to_string(recMeta.revision());
+                key += '/'; key += std::to_string(getSeriesPool()->rev);
+                key += '/'; key += std::to_string(viewerLibrary.revision());
+                key += '/'; key += std::to_string(progressFinished.revision());
+                key += '/'; key += std::to_string(watchSessions.revision());
+            }
             for (const auto &id : touched) { key += '\n'; key += id; }
             if (hideWatched) { key += "\n\x01"; for (const auto &id : watchedMovies) { key += '\n'; key += id; } }
 
@@ -6194,17 +6805,17 @@ int main(int argc, char **argv) {
                 json doc;
                 if (fromTree && !filtered) {
                     // Nothing to filter (every TV profile without a cap): written straight from the tree, with
-                    // the ages, the day's shelves and the lean drop applied on the way (CatalogWire.h
-                    // dumpCatalogView) — the same text as the copy below, without copying the tree.
+                    // the ages, the day's personalized shelves, any injected series_index recommendations, and
+                    // the lean drop applied on the way (CatalogWire.h dumpCatalogView) — without copying the tree.
                     const json &tree = snap->parsed;
-                    const json rows = umpgw::composeHomeRows(tree.at("titles"), tree.value("homeRows", json::array()), touched, seed);
+                    const auto built = buildFeedForViewer(tree.at("titles"), tree.value("homeRows", json::array()), prof, seed, maxAge, /*composeHome=*/true);
                     const std::set<std::string> drop = lean ? umpgw::ytmTrackListsToDrop(tree) : std::set<std::string>();
-                    body = umpgw::dumpCatalogView(tree, rows, drop, [&](const std::string &id, const json &t) -> int {
+                    body = umpgw::dumpCatalogView(tree, built.feed.homeRows, drop, [&](const std::string &id, const json &t) -> int {
                         // TMDB's certificates fill the ages the sources left empty (AgeRatings.h), as below.
                         if (t.is_object() && umpgw::ageFromLabel(t.value("age", std::string())) < 0)
                             return ageRatings.ageOfId(id);
                         return -1;
-                    });
+                    }, built.extraTitles);
                     body = umpgw::replaceAllOnce(body, "__IMGHOST__", imghost);
                 } else if (fromTree) {
                     doc = snap->parsed;
@@ -6254,7 +6865,20 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (doc.is_object() && doc.contains("titles") && doc["titles"].is_object()) {
-                    doc["homeRows"] = umpgw::composeHomeRows(doc["titles"], doc.value("homeRows", json::array()), touched, seed);
+                    if (kidsCap) {
+                        doc["homeRows"] = umpgw::composeHomeRows(doc["titles"], doc.value("homeRows", json::array()), touched, seed);
+                    } else {
+                        const auto built = buildFeedForViewer(doc["titles"], doc.value("homeRows", json::array()), prof, seed, maxAge, /*composeHome=*/true);
+                        for (auto &[eid, et] : built.extraTitles.items()) {
+                            if (!doc["titles"].contains(eid)) {
+                                json card = et;
+                                if (!fromTree && card.contains("poster") && card["poster"].is_string())
+                                    card["poster"] = umpgw::replaceAllOnce(card["poster"].get<std::string>(), "__IMGHOST__", imghost);
+                                doc["titles"][eid] = std::move(card);
+                            }
+                        }
+                        doc["homeRows"] = built.feed.homeRows;
+                    }
                     if (lean) umpgw::dropYtmTrackLists(doc);
                     body = doc.dump();
                     if (fromTree) body = umpgw::replaceAllOnce(body, "__IMGHOST__", imghost);
@@ -6589,31 +7213,6 @@ int main(int argc, char **argv) {
         return kEmptyTitles;
     };
 
-    // Content-based similarity score for a candidate title against a seed (shared by I2 recommendations
-    // and I13 /api/similar). Multi-signal — genre-overlap COUNT dominates, then year proximity, same-type,
-    // a same-franchise boost, a mild popularity (log votes) + rating nudge — instead of bare IMDb rating.
-    // Returns < 0 when there's no shared genre (caller drops it).
-    auto simScore = [](const json &t, const std::set<std::string> &gset, int seedYear,
-                       const std::string &seedType, const std::string &seedColl) -> double {
-        if (!t.is_object()) return -1.0;
-        int overlap = 0;
-        if (t.contains("genres") && t["genres"].is_array())
-            for (const auto &x : t["genres"]) if (x.is_string() && gset.count(x.get<std::string>())) ++overlap;
-        const std::string coll = ump::collectionKey(t.value("title", std::string()));
-        const bool sameFranchise = !seedColl.empty() && coll == seedColl;
-        if (overlap <= 0 && !sameFranchise) return -1.0;   // unrelated
-        double score = overlap * 10.0;
-        if (sameFranchise) score += 25.0;                  // same franchise is a strong "similar" signal
-        const int y = t.value("year", 0);
-        if (seedYear > 0 && y > 0) { int d = std::abs(y - seedYear); score += (d <= 2 ? 6.0 : d <= 5 ? 4.0 : d <= 10 ? 2.0 : 0.0); }
-        if (!seedType.empty() && t.value("type", std::string()) == seedType) score += 3.0;
-        const double votes = t.value("imdbVotes", 0.0);
-        if (votes > 0) score += std::log10(votes + 10.0);  // small popularity tie-break
-        score += t.value("imdb", 0.0) * 0.1;               // mild rating nudge (no longer the dominant factor)
-        if (t.value("available", false)) score += 2.0;     // prefer something the user can actually play
-        return score;
-    };
-
     // ---- upcoming-episodes calendar (#19): TMDB next_episode_to_air per series --------------------
     server.Get("/api/calendar", [&](const httplib::Request &, httplib::Response &res) {
         if (!tmdb->enabled()) { sendError(res, "TMDB not configured", 503); return; }
@@ -6697,117 +7296,57 @@ int main(int argc, char **argv) {
         sendJson(res, out);
     });
 
-    // ---- "Because you watched X": recommendation rows from watch history -----
-    // Seeds are titles the user actually ENGAGED with (progress past a threshold), not anything they
-    // merely opened; candidates share a genre/franchise, are unwatched AND playable, and are ranked by
-    // the multi-signal simScore (not bare IMDb). Near-duplicate seed rows (subset genre sets) are skipped.
+    // ---- Personalized recommendations: «Для вас» + «Потому что вы смотрели X» (Recommendations.h) -----
+    // Shares the exact composition with /api/catalog so zero cards duplicate across recRows and HomeFeed,
+    // off-catalog watched titles (series_index, WatchSessions, CDN films) resolve as real seeds,
+    // RU/EN genres unify via IDF cosine, TMDB collaborative graph & keywords fuse when cached,
+    // dismissed cards («Не предлагать») are excluded & teach negative affinity, and playable series_index
+    // discoveries are pre-injected into /api/catalog's titles map.
     server.Get("/api/recommendations", [&](const httplib::Request &req, httplib::Response &res) {
         std::shared_ptr<const CatalogSnapshot> liveKeep; const json &titles = liveTitles(liveKeep);
+        if (titles.empty()) { sendJson(res, json::array()); return; }
         const std::string profile = req.has_param("profile") ? req.get_param_value("profile") : std::string();
-        std::set<std::string> watched;
-        for (const auto &p : recentProgress(48, profile)) watched.insert(p.id);
-
-        // Eligible seeds: engaged (>= 0.6). If none clear that bar (a user who only ever skips around),
-        // relax to "started at all" so the rows aren't empty — /api/similar covers true cold-start.
-        auto collectSeeds = [&](double minProg) {
-            std::vector<ump::ProgressEntry> v;
-            for (const auto &p : recentProgress(24, profile))
-                if (p.progress >= minProg && titles.contains(p.id) && titles[p.id].is_object()) v.push_back(p);
-            return v;
-        };
-        std::vector<ump::ProgressEntry> seedsList = collectSeeds(0.6);
-        if (seedsList.empty()) seedsList = collectSeeds(0.05);
-        // A daily draw, like the home shelves (HomeFeed.h): the most recent title always seeds a shelf,
-        // the next two come from the following six in an order that changes with the day — and each
-        // shelf keeps its six closest matches and draws the rest from the next thirty, so «Потому что вы
-        // смотрели» does not show the same twenty cards for a month either.
-        umpgw::FeedRng feedRng(umpgw::feedSeed(profile, nowMs()) ^ 0x5EEDULL);
-        if (seedsList.size() > 2) {
-            std::vector<ump::ProgressEntry> rest(seedsList.begin() + 1, seedsList.begin() + static_cast<long>(std::min<size_t>(seedsList.size(), 7)));
-            for (size_t i = rest.size(); i > 1; --i) std::swap(rest[i - 1], rest[feedRng.below(i)]);
-            std::vector<ump::ProgressEntry> rotated{seedsList.front()};
-            rotated.insert(rotated.end(), rest.begin(), rest.end());
-            for (size_t i = 7; i < seedsList.size(); ++i) rotated.push_back(seedsList[i]);
-            seedsList = rotated;
-        }
-
-        json rows = json::array();
-        std::vector<std::set<std::string>> emittedGenreSets;
-        int seeds = 0;
-        for (const auto &p : seedsList) {
-            if (seeds >= 3) break;
-            const json &seed = titles[p.id];
-            std::set<std::string> g;
-            if (seed.contains("genres") && seed["genres"].is_array())
-                for (const auto &x : seed["genres"]) if (x.is_string()) g.insert(x.get<std::string>());
-            if (g.empty()) continue;
-            // Skip a seed whose genres are a subset of one we already emitted (its row would be redundant).
-            bool redundant = false;
-            for (const auto &prev : emittedGenreSets)
-                if (std::includes(prev.begin(), prev.end(), g.begin(), g.end())) { redundant = true; break; }
-            if (redundant) continue;
-            const std::string seedColl = ump::collectionKey(seed.value("title", std::string()));
-            const int seedYear = seed.value("year", 0);
-            const std::string seedType = seed.value("type", std::string());
-            std::vector<std::pair<std::string, double>> cand;
-            for (const auto &[id, t] : titles.items()) {
-                if (id == p.id || watched.count(id) || !t.is_object()) continue;
-                if (!t.value("available", false)) continue;   // recommend only what's playable now
-                double sc = simScore(t, g, seedYear, seedType, seedColl);
-                if (sc > 0) cand.emplace_back(id, sc);
-            }
-            if (cand.size() < 4) continue;
-            std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
-            json items = json::array();
-            for (size_t i = 0; i < cand.size() && i < 6; ++i) items.push_back(cand[i].first);   // the closest six, always
-            std::vector<std::pair<std::string, double>> rest(cand.begin() + static_cast<long>(std::min<size_t>(6, cand.size())),
-                                                             cand.begin() + static_cast<long>(std::min<size_t>(36, cand.size())));
-            while (!rest.empty() && items.size() < 20) {                // weighted draw from the next thirty
-                double total = 0.0;
-                for (const auto &c : rest) total += c.second;
-                double r = feedRng.uniform() * total;
-                size_t k = 0;
-                for (; k + 1 < rest.size(); ++k) { r -= rest[k].second; if (r < 0) break; }
-                items.push_back(rest[k].first);
-                rest.erase(rest.begin() + static_cast<long>(k));
-            }
-            rows.push_back(json{{"key", "because_" + p.id}, {"seedId", p.id},
-                                {"title", "Потому что вы смотрели «" + seed.value("title", std::string()) + "»"},
-                                {"items", items}});
-            emittedGenreSets.push_back(g);
-            ++seeds;
-        }
-        // The "Популярное сейчас" shelf that used to follow here was the same formula as the catalog's
-        // «Популярное у вас» — the same twenty cards twice on one screen. The home feed has that shelf
-        // (with a daily draw now, HomeFeed.h); this endpoint keeps to the history-driven ones.
-        sendJson(res, rows);
+        uint64_t seed = umpgw::feedSeed(profile, nowMs());
+        if (req.has_param("feedSeed")) { try { seed = std::stoull(req.get_param_value("feedSeed")); } catch (...) {} }
+        int maxAge = std::min(parentalCap(), profileCapFor(req));
+        if (req.has_param("maxAge")) { try { maxAge = std::min(maxAge, std::stoi(req.get_param_value("maxAge"))); } catch (...) {} }
+        const json staticRows = (liveKeep && liveKeep->parsed.is_object())
+                              ? liveKeep->parsed.value("homeRows", json::array()) : json::array();
+        const auto built = buildFeedForViewer(titles, staticRows, profile, seed, maxAge, /*composeHome=*/false);
+        sendJson(res, built.feed.recRows);
     });
 
-    // ---- "Похожее": content-based similar titles for a single title (I13) ----
-    // Works WITHOUT any watch history (powers the title page's "Похожее" row AND cold-start discovery
-    // from the hero). Ranks the whole catalog by simScore against the given title; biased toward playable.
+    // ---- "Похожее": hybrid content + TMDB similar titles for a single title (I13) ----
+    // Works WITHOUT watch history (powers the title page's "Похожее" row). Resolves seeds from both the
+    // snapshot catalog and series_index. Optional ?profile= excludes already watched/dismissed items.
     server.Get("/api/similar", [&](const httplib::Request &req, httplib::Response &res) {
         if (!req.has_param("id")) { sendError(res, "missing query param: id", 400); return; }
         const std::string seedId = req.get_param_value("id");
         std::shared_ptr<const CatalogSnapshot> liveKeep; const json &titles = liveTitles(liveKeep);
-        if (!titles.contains(seedId) || !titles[seedId].is_object()) { sendError(res, "title not found", 404); return; }
-        const json &seed = titles[seedId];
-        std::set<std::string> g;
-        if (seed.contains("genres") && seed["genres"].is_array())
-            for (const auto &x : seed["genres"]) if (x.is_string()) g.insert(x.get<std::string>());
-        const std::string seedColl = ump::collectionKey(seed.value("title", std::string()));
-        const int seedYear = seed.value("year", 0);
-        const std::string seedType = seed.value("type", std::string());
-
-        std::vector<std::pair<std::string, double>> cand;
-        for (const auto &[id, t] : titles.items()) {
-            if (id == seedId || !t.is_object()) continue;
-            double sc = simScore(t, g, seedYear, seedType, seedColl);
-            if (sc > 0) cand.emplace_back(id, sc);
+        const auto pool = getSeriesPool();
+        const auto metaSnap = recMeta.snapshot();
+        umpgw::RecItem seedItem;
+        bool found = false;
+        if (titles.contains(seedId) && titles[seedId].is_object()) {
+            seedItem = umpgw::recItemFromCatalogJson(seedId, titles[seedId], metaSnap.get());
+            found = true;
+        } else {
+            const std::string ck = umpgw::recCatIdKey(seedId);
+            if (!ck.empty()) {
+                if (auto it = pool->allByCatKey.find(ck); it != pool->allByCatKey.end()) {
+                    seedItem = it->second;
+                    seedItem.id = seedId;
+                    found = true;
+                }
+            }
         }
-        std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
-        json items = json::array();
-        for (size_t i = 0; i < cand.size() && i < 16; ++i) items.push_back(cand[i].first);
+        if (!found) { sendError(res, "title not found", 404); return; }
+        std::set<std::string> exclIds, exclTcs, exclCats;
+        if (req.has_param("profile")) {
+            const auto st = collectViewerState(req.get_param_value("profile"), titles, *pool, metaSnap.get());
+            exclIds = st.excludeIds; exclTcs = st.excludeTconsts; exclCats = st.excludeCatKeys;
+        }
+        const json items = umpgw::rankSimilarTitles(seedItem, titles, metaSnap.get(), exclIds, exclTcs, exclCats, 16);
         sendJson(res, json{{"seedId", seedId}, {"items", items}});
     });
 
@@ -6977,6 +7516,7 @@ int main(int argc, char **argv) {
         try {
             auto [status, result] = viewerLibrary.update(profile, b.value("device",std::string()), b.value("ops",json::array()), false,
                                                        viewerProfiles.cutoffLocked(profile));
+            if (status == 200 && b.contains("ops") && b["ops"].is_array() && !b["ops"].empty()) recMeta.wake();
             sendJson(res, result, status);
         } catch (const json::exception &) { sendError(res, "invalid library change", 400); }
     };
@@ -7596,17 +8136,26 @@ int main(int argc, char **argv) {
         if (result.is_null()) { sendError(res,"command not found",404); return; }
         sendJson(res,result);
     });
+    auto isServiceAction = [](const std::string &action) {
+        return action == "showask" || action == "artask"
+            || action == "kv3dask" || action == "kv3dkey" || action == "kv3dres";
+    };
     server.Post("/api/remote", [&](const httplib::Request &req, httplib::Response &res) {
         json b = json::parse(req.body, nullptr, false);
         if (!b.is_object() || !b.contains("action")) { sendError(res, "body must contain action", 400); return; }
+        const std::string action = b.value("action", std::string());
         // «Трой, включи …»: start the TV's search and track 1's link now, not after its next poll.
-        if (b.value("action", std::string()) == "music") ytmWarmMusic(b.value("arg", json()));
+        if (action == "music") ytmWarmMusic(b.value("arg", json()));
         std::lock_guard<std::mutex> lk(remoteMutex);
-        json cmd{{"seq", ++remoteSeq}, {"action", b.value("action", std::string())}, {"arg", b.value("arg", json())}};
+        json cmd{{"seq", ++remoteSeq}, {"action", action}, {"arg", b.value("arg", json())}};
         const std::string requested = b.value("target",std::string());
+        // Bus actions (showask, artask, kv3dask, kv3dkey, kv3dres) are polled by PC services
+        // without X-UMP-Device; never bind them to a player device.
+        const bool bus = requested.empty() && isServiceAction(action);
         // The original phone and HA interfaces address the TV without a target field.
         // Keep their old queue when only unidentified clients are connected.
-        const auto target = remoteDevices.resolve(requested.empty() ? "tv" : requested, nowMs());
+        const std::string target = bus ? std::string()
+            : remoteDevices.resolve(requested.empty() ? "tv" : requested, nowMs());
         if (!requested.empty() && target.empty()) { sendError(res, "Устройство пока не подключилось", 503); return; }
         if (!target.empty()) cmd["target"] = target;
         remoteDevices.sent(remoteSeq, target, cmd["action"], cmd["arg"], nowMs());
@@ -7632,19 +8181,24 @@ int main(int argc, char **argv) {
             auto ready = [&] { return remoteSeq != since || (stateWake && remoteStateGen != gen0) || g_shuttingDown.load(); };
             remoteCv.wait_until(lk, until, ready);
         }
+        const bool explicitTarget = req.has_param("target");
+        const auto target = remoteDevices.resolve(explicitTarget ? req.get_param_value("target") : "tv", nowMs());
         json out = json::array();
         for (const auto &c : remoteCmds) {
-            const auto target = c.value("target",std::string());
-            if (c.value("seq",0LL) > since && (target.empty() || target == device)) out.push_back(c);
+            if (c.value("seq", 0LL) <= since) continue;
+            const auto cmdTarget = c.value("target", std::string());
+            const bool bus = cmdTarget.empty() && isServiceAction(c.value("action", std::string()));
+            const bool match = device.empty()
+                ? (bus || cmdTarget.empty() || (!target.empty() && cmdTarget == target))
+                : (!bus && (cmdTarget.empty() || cmdTarget == device));
+            if (match) out.push_back(c);
         }
         // Stale now-playing (client crashed / lost network — it pushes every ~5s) → report nothing rather
         // than freeze the phone on a dead title.
         const bool fresh = remoteStateMs > 0 && nowMs() - remoteStateMs < 30000;
         json body{{"seq", remoteSeq}, {"commands", out}, {"state", fresh ? remoteState : json::object()}};
-        const bool explicitTarget = req.has_param("target");
-        const auto target = remoteDevices.resolve(explicitTarget ? req.get_param_value("target") : "tv",nowMs());
         if (explicitTarget || !target.empty()) {
-            body["state"] = remoteDevices.state(target,nowMs());
+            body["state"] = remoteDevices.state(target, nowMs());
             body["profile"] = remoteDevices.profile(target);
         }
         if (req.has_param("wait")) body["wait"] = waitS;   // "this gateway long-polls": the caller may poll again at once
@@ -8196,6 +8750,32 @@ int main(int argc, char **argv) {
             if (auto hit = movieMemo.hit(offer.substr(5))) return ump::umedia::seriesListingRef(hit->ref);
         return ump::umedia::seriesListingRef(offer);
     };
+    // Direct umedia.click ref (series listing or movie node) so a client playing a gateway-hosted
+    // copy (cache / prepared / download / merged local) can fail over directly if the gateway dies.
+    auto umediaDirectRef = [&](const std::string &id) -> std::string {
+        const auto adapter = sources.get("umedia");
+        if (!adapter || !adapter->enabled()) return {};
+        const auto snap = getSnap();
+        std::string offer = id;
+        if (auto it = snap->offers.find(id); it != snap->offers.end() && !it->second.empty()) {
+            const auto match = std::find_if(it->second.begin(), it->second.end(), [](const auto &candidate) {
+                return sourceOfId(candidate) == "umedia";
+            });
+            if (match == it->second.end()) return {};
+            offer = *match;
+        }
+        auto accept = [](std::string ref) -> std::string {
+            if (ref.ends_with("#.XML")) ref.resize(ref.size() - 5);
+            if (ref.rfind("http://umedia.click", 0) == 0 || ref.rfind("https://umedia.click", 0) == 0)
+                return ref;
+            return {};
+        };
+        if (auto it = snap->idToRef.find(offer); it != snap->idToRef.end())
+            return accept(it->second);
+        if (offer.starts_with("imdb_"))
+            if (auto hit = movieMemo.hit(offer.substr(5))) return accept(hit->ref);
+        return accept(offer);
+    };
 
     // Queue one original. Existing downloads, active work and completed cache files take precedence.
     auto queueRawCopy = [&](const std::string &key, const std::string &id, int s, int e, const Resolved &R,
@@ -8394,6 +8974,14 @@ int main(int argc, char **argv) {
             std::cout << "cache: s" << s << "e" << e << " -> " << umpgw::pickName(pick)
                       << " for exo (prefers the original)" << std::endl;
 
+        // Direct fallback ref computed on the original id (before canonical-offer rewrite below),
+        // omitted for one-viewing kids reservations that must stay gated on the gateway.
+        const bool oneViewingKids = [&] {
+            const auto cap = kidsCapFor(req);
+            return cap && rawId.rfind("ytv_", 0) != 0 && rawId.rfind("ytm_", 0) != 0 && !kidsAllowsId(*cap, rawId);
+        }();
+        const std::string fallbackRef = oneViewingKids ? std::string() : umediaDirectRef(rawId);
+
         // libVLC prefers this H.264 file. Exo can also play it if Umedia requires browser verification.
         auto sendPrepared = [&](const std::string &pf) {
             const std::string url = hostBase + "/conv/" + pf;
@@ -8409,6 +8997,7 @@ int main(int argc, char **argv) {
                 {"streams", json::array({json{{"url", url}, {"quality", "prepared"}, {"source", "prepared"}}})},
                 {"audio", json::array()}, {"container", "mp4"}, {"headers", json::object()},
                 {"expiresAtMs", nullptr}, {"source", "prepared"}, {"offline", true}, {"video", vhint}};
+            if (!fallbackRef.empty()) body["directRef"] = fallbackRef;
             const auto frameSource=std::filesystem::path(preparedDir)/pf;
             attachPreview(body,req,frameSource,preparedRevision(frameSource),"prepared",s,e);
             if (json c = credits.creditsFor(ckey); !c.is_null()) body["credits"] = std::move(c);
@@ -8440,6 +9029,7 @@ int main(int argc, char **argv) {
                 {"streams", json::array({json{{"url", url}, {"quality", "local"}, {"source", src}}})},
                 {"audio", json::array()}, {"container", ""}, {"headers", json::object()},
                 {"expiresAtMs", nullptr}, {"source", src}, {"offline", true}};
+            if (!fallbackRef.empty()) body["directRef"] = fallbackRef;
             // The same file probe the CDN path attaches — read straight off the disk here. Without it a
             // DOWNLOADED B-frame XviD rip played WORSE than the streamed one: the client picks its decoder
             // from this hint, and with the hint missing it hands the rip to the TV's hardware MPEG-4
@@ -8553,6 +9143,7 @@ int main(int argc, char **argv) {
                 {"streams", json::array({json{{"url", url}, {"quality", ""}, {"source", "local"}}})},
                 {"audio", json::array()}, {"subtitles", subs}, {"container", ""},
                 {"headers", json::object()}, {"expiresAtMs", nullptr}, {"source", "local"}};
+            if (!fallbackRef.empty()) body["directRef"] = fallbackRef;
             attachPreview(body,req,std::filesystem::path(localMediaDir)/fileRel,localRevision(*sp,fileRel),"local",s,e);
             if (json c = credits.creditsFor(ckey); !c.is_null()) body["credits"] = std::move(c);
             sendJson(res, body);
@@ -8941,6 +9532,28 @@ int main(int argc, char **argv) {
         sendJson(res, json{{"ok", true}});
     });
 
+    // Queue current and next seasons for the shared image-cache worker.
+    const bool prewarmOn = umediaCatalogMode && envStr("UMP_IMG_PREWARM") != "0";
+    std::atomic<bool> prewarmStop{false};
+    std::mutex prewarmMu;
+    std::condition_variable prewarmCv;
+    std::deque<std::pair<std::string, int>> prewarmSeasons;
+    bool prewarmRequested = false;
+    auto warmSeriesArt = [&](const std::string &tc, int season, bool hasNext) {
+        if (!prewarmOn) return;
+        {
+            std::lock_guard<std::mutex> lk(prewarmMu);
+            for (int s = season + (hasNext ? 1 : 0); s >= season; --s) {
+                const auto key = std::make_pair(tc, s);
+                std::erase(prewarmSeasons, key);
+                prewarmSeasons.push_front(key);
+            }
+            if (prewarmSeasons.size() > 16) prewarmSeasons.resize(16);
+            prewarmRequested = true;
+        }
+        prewarmCv.notify_one();
+    };
+
     // ---- umedia: live browse + search (real catalogue from the paid provider) ----------------
     // browse(ref="") -> root tv.xml; otherwise ref is a playlist_url. Returns catalog candidates
     // (title/ref/poster/year/genres) the client can render directly — no external metadata provider.
@@ -9199,7 +9812,12 @@ int main(int argc, char **argv) {
             const int left = std::max(0, epMetaBudgetMs - spent);
             if (metaPending.valid()) umpgw::EpisodeMetaStore::wait(metaPending, left);
             else if (maxEp > 0 && epMeta.needs(tconst, wantSeason, maxEp)) epMeta.ensure(tconst, wantSeason, left, maxEp);
-            epMeta.ensureAsync(tconst, 0);
+            if (!eps.empty()) {
+                const bool hasNext = wantSeason < seasonCount;
+                if (hasNext) epMeta.ensureAsync(tconst, wantSeason + 1);
+                warmSeriesArt(tconst, wantSeason, hasNext);
+                epMeta.ensureAsync(tconst, 0);
+            }
             overlayEpisodeMeta(eps, tconst, wantSeason, imghost, epMeta);
             out["imdbId"] = tconst;
             if (tconstGuessed) out["imdbIdSource"] = "resolver";
@@ -9292,7 +9910,15 @@ int main(int argc, char **argv) {
         // Kids mode: the TV searches the kids catalog it already holds; the IMDb index and the provider's
         // crawl would offer a child every title there is.
         if (kidsCapFor(req)) { sendJson(res, json::array()); return; }
-        const std::string q = req.has_param("q") ? req.get_param_value("q") : std::string();
+        std::string q = req.has_param("q") ? req.get_param_value("q") : std::string();
+        static const std::regex yearSuffix(R"(\s+\(([0-9]{4})\)\s*$)");
+        std::smatch suffix;
+        int year = 0;
+        if (std::regex_search(q, suffix, yearSuffix) && suffix.position() > 0) {
+            year = std::stoi(suffix[1].str());
+            q.resize(static_cast<size_t>(suffix.position()));
+        }
+        const auto yearMatches = [year](int candidate) { return !year || candidate == year; };
         const std::string nq = lookupNorm(q);
         // Proxied umedia posters come back as "__IMGHOST__/api/img?u=…"; point that placeholder at this
         // gateway (the host the client reached us on), exactly like /api/catalog does — otherwise the
@@ -9324,7 +9950,7 @@ int main(int argc, char **argv) {
         auto appendUmediaHits = [&](const std::unordered_set<std::string> &skip) {
             for (const auto &en : idx->v) {
                 if (out.size() >= 120) break;
-                if (!normMatches(en.norm)) continue;
+                if (!yearMatches(en.year) || !normMatches(en.norm)) continue;
                 const std::string &uref = en.ref;
                 if (uref.empty() || skip.count(uref)) continue;
                 json o = en.obj();   // {title, origTitle, year, genres, country, poster, ref, browsable}
@@ -9343,12 +9969,18 @@ int main(int argc, char **argv) {
             const auto snapshot = getSnap();
             const auto *lookupCatalog = snapshot->searchCat();
             if (lookupCatalog->loaded() && !lookupCatalog->search(q).empty()) return;
-            const auto hits = umedia->search(q, {});
+            auto hits = umedia->search(q, {});
             if (!hits) return;
+            // The provider may list sequels before the exact title. Spend the limited browse
+            // budget on the requested film first, then consider partial matches.
+            std::stable_partition(hits->begin(), hits->end(), [&](const ump::SearchResult &hit) {
+                return yearMatches(hit.year.value_or(0)) &&
+                       (lookupNorm(hit.rawTitle) == nq || (hit.origTitle && lookupNorm(*hit.origTitle) == nq));
+            });
             int browseBudget = 3;
             for (const auto &hit : *hits) {
                 if (out.size() >= 8) break;
-                if (hit.rawTitle.empty() || hit.sourceRef.empty() ||
+                if (!yearMatches(hit.year.value_or(0)) || hit.rawTitle.empty() || hit.sourceRef.empty() ||
                     !(normMatches(lookupNorm(hit.rawTitle)) ||
                       (hit.origTitle && normMatches(lookupNorm(*hit.origTitle))))) continue;
                 if (hit.isBrowsable) {
@@ -9400,7 +10032,7 @@ int main(int argc, char **argv) {
 
         for (size_t row = 0; row < imdbSeriesIdx.size(); ++row) {
             const umpgw::ImdbSeriesView e = imdbSeriesIdx.at(row);
-            if (!normMatches(e.norm)) continue;
+            if (!yearMatches(e.year) || !normMatches(e.norm)) continue;
             json o;
             o["title"] = std::string(e.title);
             if (!e.orig.empty()) o["origTitle"] = std::string(e.orig);
@@ -9453,7 +10085,7 @@ int main(int argc, char **argv) {
     // One poster: serve it from the on-disk cache, else fetch it upstream and cache it. Shared by
     // /api/img and the prewarm pass below so the SSRF guard, the is-it-really-an-image check and the
     // atomic cache write can never drift apart between the two.
-    //   returns: 0 ok (body+mime set) | 400 bad scheme | 403 host refused | 404 unavailable/not an image
+    //   returns: 0 ok (body+mime set) | 400 bad scheme | 403 host refused | 404 absent | 503 retryable
     // The relay's image route is skipped for a minute after it fails at the transport level, so a dead
     // VPS costs the prewarm (sequential, hundreds of covers) one connect timeout, not one per cover.
     std::atomic<long long> relayImgDownUntil{0};
@@ -9519,19 +10151,24 @@ int main(int argc, char **argv) {
         // cache key stays `u`, the canonical url, so every cover cached before the relay existed is
         // still a hit and the relay's token never reaches a file name or a client.
         const bool relayImgOk = !tmdbRelay.empty() && nowMs() >= relayImgDownUntil.load();
+        const auto legs = umpgw::imageFetchLegs(u, relayImgOk ? tmdbRelay : std::string());
+        if (legs.empty()) return 404;
+        const bool usesRelay = uHost == "image.tmdb.org" || uHost == "imagetmdb.com" || uHost == "www.imagetmdb.com";
+        bool missing = !usesRelay || tmdbRelay.empty() || relayImgOk;
         std::string got;
-        bool refused = false;   // a host answered "no" (not "unreachable"): only that is remembered as a miss
-        for (const auto &leg : umpgw::imageFetchLegs(u, relayImgOk ? tmdbRelay : std::string())) {
+        for (const auto &leg : legs) {
             ump::IHttpClient &http = leg.relay ? static_cast<ump::IHttpClient &>(relayHttp)
                                                : static_cast<ump::IHttpClient &>(httpClient);
             ump::HttpHeaders hdrs{{"User-Agent", "Mozilla/5.0"}};
             if (!leg.relay) hdrs["Referer"] = "http://umedia.click/";
             auto resp = http.get(leg.url, hdrs);
-            if (!resp || resp->status >= 500) {
+            if (resp && (resp->status == 404 || resp->status == 410)) continue;
+            missing = false;
+            if (!resp || resp->status >= 500 || resp->status == 429) {
                 if (leg.relay) relayImgDownUntil.store(nowMs() + 60000);
                 continue;
             }
-            if (resp->status < 200 || resp->status >= 300 || resp->body.empty()) { refused = true; continue; }
+            if (resp->status < 200 || resp->status >= 300 || resp->body.empty()) continue;
             // Only cache something that IS an image. Upstreams answer a dead/blocked poster with a 200 +
             // an HTML error/captcha page surprisingly often; without this check that page got written as
             // a .img and served as image/jpeg FOREVER — the cache never expires, so a single bad moment
@@ -9539,18 +10176,17 @@ int main(int argc, char **argv) {
             // (rather than trusting Content-Type) also lets us answer with the true type instead of a
             // blanket jpeg — and move on to the next host instead of giving up.
             const std::string m = imageMimeOf(resp->body);
-            if (m.empty()) { refused = true; continue; }
+            if (m.empty()) continue;
             got = std::move(resp->body);
             mime = m;
             break;
         }
         if (got.empty()) {                                        // no host had it: don't poison the cache
-            // An outage (every host unreachable) is not remembered: covers must come back with the network.
-            if (refused) {
-                std::lock_guard<std::mutex> lk(imgMissMu);
-                if (imgMiss.size() > 20000) imgMiss.clear();      // a bound, not a policy: misses are rare
-                imgMiss[u] = nowMs();
-            }
+            // A timeout, rate limit or bad payload from any leg is not a definitive miss.
+            if (!missing) return 503;
+            std::lock_guard<std::mutex> lk(imgMissMu);
+            if (imgMiss.size() > 20000) imgMiss.clear();
+            imgMiss[u] = nowMs();
             return 404;
         }
         // Atomic write (temp + rename): two concurrent first-time misses for the same poster must not
@@ -9630,7 +10266,8 @@ int main(int argc, char **argv) {
         switch (imgFetchCached(u, body, mime)) {
             case 400: sendError(res, "unsupported scheme", 400); return;
             case 403: sendError(res, "host not allowed", 403); return;
-            case 404: res.status = 404; return;
+            case 404: res.set_header("Cache-Control", "no-store"); res.status = 404; return;
+            case 503: res.set_header("Cache-Control", "no-store"); res.status = 503; return;
             default: break;
         }
         applyCors(res);
@@ -9775,64 +10412,87 @@ int main(int argc, char **argv) {
         });
     }
 
-    std::atomic<bool> prewarmStop{false};
-    std::mutex prewarmMu;
-    std::condition_variable prewarmCv;
+    // Start with episode stills for opened and recently watched shows, then warm the catalog's art.
+    // A single worker shares /api/img's validation, cache keys and in-flight deduplication.
     std::thread prewarmThread;
-    const bool prewarmOn = !(std::getenv("UMP_IMG_PREWARM") && std::string(std::getenv("UMP_IMG_PREWARM")) == "0");
-    if (prewarmOn && umediaCatalogMode) {
+    if (prewarmOn) {
         prewarmThread = std::thread([&] {
-            static constexpr const char *kPrefix = "__IMGHOST__/api/img?u=";
-            // Attempts spent per url, so a cover whose upstream is simply GONE (a 404 that will never
-            // heal) can't be retried on every pass forever. Once the un-warmed remainder is all
-            // exhausted, `failed` reaches 0 and the thread retires normally.
-            constexpr int kMaxTries = 5;
-            std::unordered_map<std::string, int> tries;
-            int idlePasses = 0;
-            while (!prewarmStop.load() && idlePasses < 2) {
-                {   // Never race the catalog build for the network — let startup settle first, and
-                    // leave a gap between passes for the rebuild to publish. Woken early on shutdown.
+            using Clock = std::chrono::steady_clock;
+            std::unordered_map<std::string, Clock::time_point> retryAfter;
+            Clock::time_point followUpUntil{};
+            while (!prewarmStop.load()) {
+                std::deque<std::pair<std::string, int>> seasons;
+                {
                     std::unique_lock<std::mutex> lk(prewarmMu);
-                    prewarmCv.wait_for(lk, std::chrono::seconds(20), [&] { return prewarmStop.load(); });
+                    const auto interval = Clock::now() < followUpUntil ? std::chrono::seconds(3) : std::chrono::seconds(20);
+                    prewarmCv.wait_for(lk, interval, [&] { return prewarmStop.load() || prewarmRequested; });
+                    if (prewarmRequested) followUpUntil = Clock::now() + std::chrono::seconds(15);
+                    prewarmRequested = false;
+                    seasons = prewarmSeasons;
                 }
                 if (prewarmStop.load()) break;
 
                 std::vector<std::string> want;
-                {
-                    const auto sp = getSnap();
-                    if (sp->parsed.is_object() && sp->parsed.contains("titles") && sp->parsed["titles"].is_object()) {
-                        for (const auto &[id, t] : sp->parsed["titles"].items()) {
-                            if (!t.is_object()) continue;
-                            for (const char *field : {"poster", "backdrop"}) {
-                                if (!t.contains(field) || !t[field].is_string()) continue;
-                                const std::string v = t[field].get<std::string>();
-                                // Only proxied REMOTE art needs warming; "__IMGHOST__/local/…" is
-                                // already a file on this disk.
-                                if (v.rfind(kPrefix, 0) != 0) continue;
-                                want.push_back(urlDecode(v.substr(std::strlen(kPrefix))));
-                            }
+                const auto sp = getSnap();
+                const auto titles = sp->parsed.find("titles");
+                if (titles != sp->parsed.end() && titles->is_object()) {
+                    for (const auto &row : recentProgress(8, {})) {
+                        if (row.s <= 0 || sp->usesSourceEpisodes(row.id)) continue;
+                        const auto t = titles->find(row.id);
+                        std::string tc = t == titles->end() ? std::string()
+                            : tconstForCatalogTitle(tconstResolver, row.id, *t, sp->idToRef);
+                        if (tc.empty()) tc = tconstResolver.forRef(row.id);
+                        if (tc.empty()) tc = progressImdb.get(row.id);
+                        if (!umpgw::isTconst(tc)) continue;
+                        seasons.emplace_back(tc, row.s);
+                        if (t != titles->end() && row.s < t->value("seasons", 0))
+                            seasons.emplace_back(tc, row.s + 1);
+                    }
+                }
+
+                std::unordered_set<std::string> seen;
+                auto enqueueArt = [&](const std::string &url) {
+                    if (!url.empty() && seen.insert(url).second) want.push_back(url);
+                };
+                std::set<std::pair<std::string, int>> visited;
+                for (const auto &[tc, season] : seasons) {
+                    if (!visited.emplace(tc, season).second) continue;
+                    epMeta.ensureAsync(tc, season);
+                    for (const auto &ep : epMeta.season(tc, season)) enqueueArt(ep.value("still", std::string()));
+                }
+                if (titles != sp->parsed.end() && titles->is_object()) {
+                    constexpr std::string_view prefix = "__IMGHOST__/api/img?u=";
+                    for (const auto &t : *titles) {
+                        if (!t.is_object()) continue;
+                        for (const char *field : {"poster", "backdrop"}) {
+                            const std::string v = t.value(field, std::string());
+                            if (v.starts_with(prefix)) enqueueArt(urlDecode(v.substr(prefix.size())));
                         }
                     }
                 }
+                std::erase_if(retryAfter, [&](const auto &entry) { return !seen.count(entry.first); });
                 int fetched = 0, failed = 0;
                 for (const auto &u : want) {
                     if (prewarmStop.load()) break;
+                    {
+                        std::lock_guard<std::mutex> lk(prewarmMu);
+                        if (prewarmRequested) break;     // put a newly opened show ahead of the catalog
+                    }
+                    auto retry = retryAfter.find(u);
+                    if (retry != retryAfter.end() && Clock::now() < retry->second) continue;
                     const std::string fname = imgCacheDir + "/" + std::to_string(hashStr(u)) + ".img";
                     std::error_code ec;
-                    if (std::filesystem::exists(fname, ec)) continue;      // already warm
-                    if (tries[u] >= kMaxTries) continue;                   // given up on for this run
+                    if (std::filesystem::exists(fname, ec)) continue;
                     std::string body, mime;
-                    if (imgFetchCached(u, body, mime) == 0) ++fetched;     // sequential = self-throttling
-                    else { ++tries[u]; ++failed; }
+                    const int outcome = imgFetchCached(u, body, mime);
+                    if (outcome == 0) {
+                        retryAfter.erase(u);
+                        ++fetched;
+                    } else {
+                        retryAfter[u] = Clock::now() + (outcome == 503 ? std::chrono::minutes(1) : std::chrono::minutes(10));
+                        ++failed;
+                    }
                 }
-                // A pass is idle only when there was genuinely nothing left to do — NOT when there was
-                // work we simply couldn't reach. `failed` matters: if the gateway starts before the
-                // network is up (a boot-time service, a TV box), every fetch fails, and retiring on
-                // that would mean never warming a single cover for the rest of the process's life.
-                // `rebuilding` matters because the background rebuild republishes with a fresh (usually
-                // LARGER) cover set, and it can run for many minutes when a configured source is down
-                // and every probe has to time out.
-                if (fetched == 0 && failed == 0 && !rebuilding.load()) ++idlePasses; else idlePasses = 0;
                 if (fetched || failed)
                     std::cout << "Poster prewarm: +" << fetched << " cached, " << failed
                               << " unavailable (of " << want.size() << " referenced)" << std::endl;
@@ -10602,5 +11262,6 @@ int main(int argc, char **argv) {
     if (ytmRefreshThread.joinable()) ytmRefreshThread.join();   // a fetch in flight ends within one InnerTube call
     epMeta.stop();   // joins the fetch workers (a fetch in flight ends within the relay client's timeout) + writes the cache
     ageRatings.stop();   // before the snapshot its source reads goes away; writes age_ratings.json
+    recMeta.stop();      // before the snapshot its source reads goes away; writes rec_meta.json
     return 0;
 }

@@ -151,7 +151,12 @@ internal sealed class GatewayWindow : Form {
             env["UMP_YTMUSIC"]=File.Exists(yt) && File.Exists(deno) ? "1" : "0";
             if(env["UMP_YTMUSIC"]=="1") { env["UMP_YTDLP"]=yt; env["UMP_YTDLP_JS_RUNTIMES"]="deno:"+deno; }
             var prep=Path.Combine(userDir,"prepare","Scripts","python.exe");
-            if(File.Exists(prep)) { env["UMP_PYTHON"]=prep; env["UMP_PREPARE_SCRIPT"]=Path.Combine(root,"tools","prepare_episode.py"); }
+            if(File.Exists(prep)) {
+                env["UMP_PYTHON"]=prep;
+                env["UMP_PREPARE_SCRIPT"]=Path.Combine(root,"tools","prepare_episode.py");
+                var rec=Path.Combine(root,"tools","recognize_song.py");
+                if(File.Exists(rec)) env["UMP_RECOGNIZE_SCRIPT"]=rec;
+            }
             child=Process.Start(info); state.Text="Запускается. Первый каталог может загружаться несколько минут."; stop.Enabled=true;
         } catch(Exception ex) { state.Text="Ошибка запуска: "+ex.Message; } finally { start.Enabled=true; }
     }

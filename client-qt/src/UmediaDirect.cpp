@@ -372,6 +372,17 @@ void UmediaDirect::probe()
     });
 }
 
+void UmediaDirect::reportGatewayStatus(bool reachable, bool immediateDown)
+{
+    if (reachable) {
+        umpGatewayReport(true);
+        refreshActive();
+    } else if (immediateDown) {
+        umpGatewayMarkDown();
+        refreshActive();
+    }
+}
+
 UmediaDirect::~UmediaDirect()
 {
     if (g_instance == this)

@@ -44,7 +44,7 @@ struct Vocab {
                          "быстро быстренько срочно скорее мне нам его ее это этот эту эти можешь можно ты будь "
                          "добр добра");
     Words prep = words("на в во с со из к ко по до за от");
-    Words music = words("музыку музыка музыки песню песня песни песенку трек трека композицию композиция мелодию");
+    Words music = words("музыку музыка музыки песню песня песни песенку песенки трек трека композицию композиция мелодию мелодия саундтрек");
     Words episodes = words("серию серия эпизод");
     Words objects = join(words("фильм фильма фильме кино сериал сериала серию серия серии эпизод эпизода видео видос "
                                "видосик ролик мультик мультфильм мультики передачу запись плеер плеера плеере "
@@ -131,9 +131,16 @@ struct Vocab {
     // Questions about what plays: every word one of these.
     Words remainKey = words("осталось остается долго закончится кончится конца");
     Words remainRest = words("сколько еще до конца конец когда минут времени там");
-    Words songKey = words("песня песню песни трек трека композиция мелодия музыка играет звучит поет исполняет "
+    Words songKey = words("песня песню песни трек трека композиция мелодия музыка саундтрек играет звучит поет исполняет "
                           "исполнитель");
     Words songAsk = words("что как кто чья чей какая какой называется название за");
+    Words songDemo = words("этом этой");
+    Words shazamWords = words("шазам шазамни зашазамь shazam");
+    Words recognizeVerbs = words("узнай узнать определи определить распознай распознать найди найти");
+    Words lyricsWord = words("текст текста тексты слова слов лирика лирику");
+    Words karaokeWord = words("караоке");
+    Words lyricsOn = words("включи включить включай покажи показать открой открыть верни вернуть дай добавь нужны хочу с");
+    Words lyricsOff = words("выключи выключить отключи отключить убери убрать скрой скрыть спрячь закрой закрыть выруби без");
     Words saveVerbs = words("запомни сохрани добавь лайкни лайк отметь нравится понравилась");
     Words saveRest = words("эту эта это мне в мое мою избранное понравившиеся любимые поставь");
 };
@@ -294,7 +301,10 @@ Intent question(const QStringList &w)
     Intent in;
     if (has(v.remainKey) && only({&v.remainKey, &v.remainRest, &units, &v.objects, &v.filler, &v.prep}))
         in.cmd = Cmd::Remain;
-    else if (has(v.songKey) && has(v.songAsk) && only({&v.songKey, &v.songAsk, &v.music, &v.filler, &v.prep}))
+    else if ((has(v.songKey) && has(v.songAsk) && only({&v.songKey, &v.songAsk, &v.music, &v.filler, &v.prep}))
+             || (has(v.music) && has(v.songAsk) && only({&v.songKey, &v.songAsk, &v.songDemo, &v.music, &v.objects, &v.filler, &v.prep}))
+             || ((has(v.shazamWords) || (has(v.recognizeVerbs) && has(v.music)))
+                 && only({&v.shazamWords, &v.recognizeVerbs, &v.songDemo, &v.music, &v.songKey, &v.objects, &v.filler, &v.prep})))
         in.cmd = Cmd::Song;
     else if (has(v.saveVerbs) && (has(v.music) || has(saveKey))
              && only({&v.saveVerbs, &v.saveRest, &v.music, &v.filler, &v.prep}))
@@ -343,6 +353,7 @@ QString name(Cmd cmd)
     case Cmd::Remain: return QStringLiteral("remain");
     case Cmd::Song: return QStringLiteral("song");
     case Cmd::Save: return QStringLiteral("save");
+    case Cmd::Lyrics: return QStringLiteral("lyrics");
     case Cmd::None: break;
     }
     return QString();
@@ -436,6 +447,12 @@ Intent parse(const QString &text)
         in.dir = has(v.subsOff) ? -1 : (has(v.subsOn) || has(v.subsRu) || has(v.subsEn)) ? 1 : 0;
         in.target = has(v.subsRu) ? QStringLiteral("ru") : has(v.subsEn) ? QStringLiteral("en") : QString();
         return is(Cmd::Subs);
+    }
+    if (plain && ((has(v.karaokeWord) && only({&v.karaokeWord, &v.lyricsOn, &v.lyricsOff, &v.music, &v.filler, &v.prep}))
+                  || (has(v.lyricsWord) && (has(v.music) || has(v.lyricsOn) || has(v.lyricsOff))
+                      && only({&v.lyricsWord, &v.music, &v.lyricsOn, &v.lyricsOff, &v.filler, &v.prep})))) {
+        in.dir = has(v.lyricsOff) ? -1 : has(v.lyricsOn) ? 1 : 0;
+        return is(Cmd::Lyrics);
     }
     // «другая озвучка» — but «озвучка» alone, or «какая озвучка?», is for the agents.
     if (plain && has(v.dub) && has(v.dubVerbs) && only({&v.dub, &v.dubVerbs, &v.objects, &v.filler, &v.prep}))

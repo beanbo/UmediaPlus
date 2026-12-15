@@ -291,5 +291,6 @@ QString ExoEngine::tracksJson()             { return callString("getTracksJson")
 int     ExoEngine::cueVersion()             { return callPrim<jint>("getCueVersion", "()I", 0); }
 QString ExoEngine::cueText()                { return callString("getCueText"); }
 QString ExoEngine::statsJson()              { return callString("getStatsJson"); }
+int     ExoEngine::loadErrors()             { return callPrim<jint>("getLoadErrors", "()I", 0); }
 QString ExoEngine::drainLog()               { return callString("drainLog"); }
 #endif   // Q_OS_ANDROID

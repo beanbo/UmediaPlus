@@ -106,8 +106,9 @@ Window {
                    src: Settings.sourceFor(sid,Catalog.title(sid).offers || [],String(e.src || "")), at: Date.now(), result: null, claimed: false }
         win.earlyOpen = eo
         DebugRelay.mark("resolve-start " + sid + " s" + eo.s + "e" + eo.e + " (before the player is built)")
+        var catPoster = (Catalog.title(sid).poster !== undefined) ? String(Catalog.title(sid).poster) : ""
         Streams.resolveAsync(sid, eo.s, eo.e, eo.src, "", "", eo.token,
-                             UmediaDirect.refFor(sid, e.poster !== undefined ? e.poster : "",
+                             UmediaDirect.refFor(sid, (e.poster !== undefined && e.poster !== "") ? e.poster : catPoster,
                                                  e.ref || Catalog.title(sid).ref || ""))
     }
     Connections {
@@ -593,7 +594,7 @@ Window {
     // the speed, the sleep timer, «сколько осталось», «что за песня», «запомни» — is the players' own
     // voiceExtra(cmd, ms, target, dir, rate).
     property var lastVoiceSeek: null
-    function voiceMedia(cmd, ms, target, dir, rate, gen) {
+    function voiceMedia(cmd, ms, target, dir, rate, gen, followUp) {
         var p = playerLoader.item
         if (cmd === "sponsor") {
             if (!playerLoader.active || !p || win.ambientOn || p.isClip !== true)
@@ -613,8 +614,34 @@ Window {
             })
             return { handled: true, pending: true }
         }
-        // The video screensaver is not a film to pause or skip: the phrase goes to the agents, the saver stays.
-        if (!(playerLoader.active && p) || win.ambientOn) return { handled: false }
+        // No active film/music player (e.g. screensaver closed the player, or on Home):
+        // an explicit «Трой, продолжи / продолжим / продолжай» resumes the last watch in the active profile.
+        if (!(playerLoader.active && p) || win.ambientOn) {
+            if (cmd === "resume" && followUp !== true && !win.troyResultVisible) {
+                var next = win.voiceResumeTarget()
+                if (next) {
+                    if (KidsMode.active) {
+                        if (KidsMode.blocked) return { handled: false }
+                        var wasAmbientK = win.ambientOn
+                        Launcher.poke()
+                        win.saverForced = false
+                        if (wasAmbientK) win.stopAmbient(false, "voice-resume")
+                        var kidsOpen = function () { win.offerKidsPlayback({ id: next.id, s: next.s || 0, e: next.e || 0 }, "home") }
+                        if (wasAmbientK) Qt.callLater(kidsOpen)
+                        else kidsOpen()
+                    } else {
+                        var wasAmbient = win.ambientOn
+                        Launcher.poke()
+                        win.saverForced = false
+                        if (wasAmbient) win.stopAmbient(false, "voice-resume")
+                        if (wasAmbient) Qt.callLater(function () { win.openSaverNext(next) })
+                        else win.openSaverNext(next)
+                    }
+                    return { handled: true, ok: true, done: "resume", music: false, ms: 0 }
+                }
+            }
+            return { handled: false }
+        }
         var music = p.isMusicPlayer === true
         var playing = p.nowPlaying === true
         if (cmd === "onward") cmd = playing ? "next" : "resume"   // a bare «дальше»
@@ -622,7 +649,7 @@ Window {
         var r = { handled: true, ok: true, done: cmd, music: music, ms: 0 }
         if (cmd === "pause") p.mediaKey(Qt.Key_MediaPause)
         else if (cmd === "resume") p.mediaKey(Qt.Key_MediaPlay)
-        else if (cmd === "next") { if (p.hasNext || p.clipRadio === true) p.goNext(); else r.ok = false }
+        else if (cmd === "next") { if (p.hasNext || p.hasNextMovie === true || p.clipRadio === true) p.goNext(); else r.ok = false }
         else if (cmd === "prev") {
             if (music) { if (p.prevTarget === null) r.done = "restart"; p.goPrev(true) }   // none before: this one again
             else {
@@ -682,11 +709,38 @@ Window {
         win.swapPosMs = posMs > 3000 ? posMs : 0
         RemoteRelay.searchClip({ req: "ui:swap", query: String(query) })
     }
+    Connections {
+        target: Settings
+        function onUseGatewayChanged() { AudioTools.refresh() }
+        function onServerIpChanged() { AudioTools.refresh() }
+    }
     function swapToSong(query, posMs) {
         if (win.swapBusy || String(query).trim() === "") return
         win.swapBusy = true
         win.swapPosMs = posMs > 3000 ? posMs : 0
         RemoteRelay.searchMusic({ req: "ui:swap", query: String(query), kind: "" })
+    }
+    function openRecognizedSong(info) {
+        if (!info) return
+        var ref = String(info.ytMusicRef || "")
+        if (ref !== "") {
+            var title = String(info.ytMusicTitle || "")
+            if (title === "") {
+                var a = String(info.artist || ""), t = String(info.title || "")
+                title = a !== "" && t !== "" ? (a + " — " + t) : (t || a)
+            }
+            var poster = String(info.ytMusicPoster || info.cover || "")
+            Catalog.rememberTitle({ id: ref, title: title, poster: poster, type: "movie", source: "ytmusic" })
+            var back = win.playerReturn
+            win.pip = false
+            win.playerEntry = { id: ref, s: 1, e: 1, title: title, poster: poster, type: "movie", posMs: 0 }
+            win.titleId = ref
+            win.playerReturn = back
+            win.screen = "player"
+            return
+        }
+        var q = String(info.query || ((info.artist || "") + " " + (info.title || ""))).trim()
+        if (q !== "") win.swapToSong(q, 0)
     }
     function swapFailed(text) {
         win.swapBusy = false
@@ -858,6 +912,23 @@ Window {
     function saverNext() {
         var l = homeScreen.continueList
         return (l && l.length > 0 && l[0] && l[0].id) ? Object.assign({}, l[0]) : null
+    }
+    // Newest resumable watch from real history in the active profile (skips placeholder catalog items and finished movies).
+    function voiceResumeTarget() {
+        var rec = ProgressStore.recentPerTitle(1, Settings.profileName)
+        if (!rec.length) return null
+        if (homeScreen._continueStale) homeScreen._catchUpContinue()
+        var l = homeScreen.continueList
+        if (!l || !l.length) return null
+        for (var i = 0; i < l.length; i++) {
+            var c = l[i]
+            if (!c || !c.id) continue
+            var isSeries = c.type === "series" || (c.s || 0) > 0
+            if (!isSeries && ProgressStore.isWatched({ positionMs: c.posMs || 0, durationMs: c.durMs || 0, progress: c.progress || 0 }))
+                continue
+            return Object.assign({}, c)
+        }
+        return null
     }
     function openSaverNext(c) {
         DebugRelay.mark("saver: OK — continue " + c.id + " s" + (c.s || 0) + "e" + (c.e || 0))
@@ -1265,7 +1336,7 @@ Window {
                 else if (showLoader.item && showLoader.item.opened) showLoader.item.remoteKey(String(arg))      // a chart / PDF / code is on top
                 else if (win.kv3dOn && p) p.kv3dRemoteKey(String(arg))
                 else if (hasPlayer) {
-                    if (String(arg) === "ok" && !p.askToFinish && !p.kidsBreak && !p.queueOpen) p.handleRemote("playpause", 0)
+                    if (String(arg) === "ok" && !p.askToFinish && !p.kidsBreak && !p.queueOpen && !p.movieKeyFocus && !p.recognizePopShown) p.handleRemote("playpause", 0)
                     else p.remoteKey(String(arg))
                 }
                 else if (win.screen === "home" && KidsMode.active) win.page(kidsHomeLoader).remoteKey(String(arg))
@@ -1396,7 +1467,7 @@ Window {
                     if (hasPlayer) Haiku.uiDone(mcmd === "pause" ? "pause" : "play", 0, true)
                     Haiku.fireEvent("troy_music", hasPlayer ? { req: mreq, ok: true, done: mcmd } : noPlayer)
                 } else if (mcmd === "next") {
-                    if (hasPlayer) { Haiku.uiDone("next", 0, p.hasNext === true || p.clipRadio === true); p.handleRemote("next", 0) }
+                    if (hasPlayer) { Haiku.uiDone("next", 0, p.hasNext === true || p.hasNextMovie === true || p.clipRadio === true); p.handleRemote("next", 0) }
                     Haiku.fireEvent("troy_music", hasPlayer ? { req: mreq, ok: true, done: "next" } : noPlayer)
                 } else if (mcmd === "prev") {
                     // The music player knows the album's previous track; the video player has no such
@@ -1415,8 +1486,14 @@ Window {
                 } else if (mcmd === "login" || mcmd === "logout")
                     Haiku.fireEvent("troy_music", { req: mreq, ok: false,
                         error: "Вход в аккаунт больше не нужен — музыка играет без него. Скажи, что включить." })
-                else if (mcmd === "lyrics")
-                    Haiku.fireEvent("troy_music", { req: mreq, ok: false, error: "Текст песни сейчас недоступен." })
+                else if (mcmd === "lyrics") {
+                    if (hasPlayer && p.isMusicPlayer === true && typeof p.toggleLyrics === "function") {
+                        var lr = p.voiceExtra("lyrics", 0, "", 0, 0, 0)
+                        Haiku.fireEvent("troy_music", { req: mreq, ok: lr.ok !== false, done: "lyrics", on: lr.on === true })
+                    } else {
+                        Haiku.fireEvent("troy_music", { req: mreq, ok: false, error: "Включите музыку, чтобы открыть текст песни." })
+                    }
+                }
                 else
                     Haiku.fireEvent("troy_music", { req: mreq, ok: false, error: "Неизвестная команда " + mcmd })
             }
@@ -1470,7 +1547,7 @@ Window {
                     var jump = parseInt(arg) || 0
                     if (jump !== 0) Haiku.uiDone(jump < 0 ? "back" : "fwd", Math.abs(jump), true)
                 }
-                else if (action === "next") Haiku.uiDone("next", 0, p.hasNext === true || p.clipRadio === true)
+                else if (action === "next") Haiku.uiDone("next", 0, p.hasNext === true || p.hasNextMovie === true || p.clipRadio === true)
                 p.handleRemote(action, arg)
             }
         }
@@ -2001,6 +2078,7 @@ Window {
                 pip: win.pip
                 swapping: win.swapBusy
                 onSwapSong: (query, posMs) => win.swapToSong(query, posMs)
+                onOpenRecognizedSong: (info) => win.openRecognizedSong(info)
                 onAmbientFailed: win.ambientNext(true)
                 onAmbientEnded: win.ambientNext(false)
                 onNextClip: (e) => { win.titleId = e.id; win.playerEntry = e }   // clips as a radio: the next one, same player
@@ -2010,6 +2088,12 @@ Window {
                     win.openYouTube(item, from)
                 }
                 onPlaylistNextRequested: win.nextPlaylistVideo()
+                onNextMovie: movie => {
+                    // A fresh movie entry, with its own progress, source, audio and artwork.
+                    if (KidsMode.active || win.screen !== "player") return
+                    win.playerEntry = movie
+                    win.titleId = movie.id
+                }
                 onPlayYouTubeRecommendation: (item) => win.playYouTube(item, win.playerReturn, win.playerEntry.youtubeFromSearch)
                 onRequestPip: { win.pip = true; win.screen = win.playerReturn }   // shrink + reveal the catalog
                 onBack: {

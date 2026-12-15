@@ -159,6 +159,8 @@ public:
     Q_INVOKABLE void setMediaHandler(const QJSValue &fn);
     Q_INVOKABLE bool isCurrentCommand(int gen) const { return gen == m_gen; }
     Q_INVOKABLE void sponsorSkipResult(int gen, bool ok, const QString &line);
+    Q_INVOKABLE void songRecognizeResult(int gen, bool ok, const QString &title, const QString &artist,
+                                         const QString &cover, const QString &error);
     // Main.qml's voiceKids(cmd, query, spkId, spkName, spkP, ear) → {handled, k, var, line, say}: kids mode by
     // voice (VoiceKids.h — «включи / выключи детский режим», «включи мультики», a kids title). handled: false —
     // the phrase goes on (to the agents) as before. say: spoken with the glyph on the card (a refusal: a child
@@ -294,7 +296,7 @@ private:
     bool quickCommand(const QString &command);       // «тише», «громче», «выключи звук» — done here
     // «пауза», «перемотай назад», «отмена» (VoiceMedia): done here and silently; false — not one, or no
     // player to do it on. window: said without the name after a step that can be repeated (only such count).
-    bool mediaCommand(const QString &command, int gen, bool window);
+    bool mediaCommand(const QString &command, int gen, bool window, bool followUp = false);
     // «включи / выключи детский режим», «включи мультики», «включи Блуи» in kids mode (VoiceKids): done here by
     // Main.qml's voiceKids(), never by an agent. ear: Ear decides who spoke (earDecides(), or a test's say-so).
     // False — not one of them, or Main.qml left it to the agents.
@@ -306,10 +308,12 @@ private:
     void showGlyph(const QJsonObject &glyph, const QString &line, int holdMs);
     // An agent's plain confirmation of something done (VoiceScene): shown as a scene, not spoken. False —
     // speak it as before.
-    bool sceneInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs);
+    bool sceneInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs,
+                      QString *kindOut = nullptr);
     // An answer to a question shown as a picture (VoiceScene::answerPicture): where the vacuum is, a room's
     // temperature, «Не расслышал» (the window then stays open for the repeat). False — spoken as before.
-    bool pictureInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs);
+    bool pictureInstead(const QString &command, const QString &speech, const QString &who, qint64 startedMs,
+                        bool followUp = false);
     // «который час», «привет»: answered here, without an agent. False — not one of them.
     bool localAnswer(const QString &command, int gen);
     // The agent failed. Is the house there at all? A quick look decides: no — a plug pulled out of its socket
@@ -431,6 +435,8 @@ private:
     bool m_earUp = false;
     bool m_liveVoice = false;
     bool m_liveStopPending = false;
+    bool m_resultVisible = false;
+    int m_resultOpenedGen = -1;
     QString m_earServerMode, m_earDevice;   // from HELLO_ACK, kept current by PONG
     bool m_earHealthy = true;        // the PC's own word (PONG healthy): its models are up and its finals work
     QStringList m_voices;            // names of the enrolled profiles

@@ -93,6 +93,27 @@ public:
     };
     Result<Certifications> certifications(const std::string &tconst, bool isTv) const;
 
+    // Recommendation features for ONE title by exact IMDb tconst (server/RecMetaStore.h):
+    // TMDB id, media type, franchise collection id, original language, genres, keyword ids,
+    // director/creator person ids, top-billed cast person ids, plus TMDB's collaborative
+    // `recommendations` and content `similar` tmdbId lists. Two calls: /find, then /{movie|tv}/{id}
+    // with append_to_response=credits,keywords,recommendations,similar.
+    // tmdbId == 0 = TMDB has no such title (200 with empty /find buckets — cacheable).
+    struct RecFeatures {
+        int tmdbId = 0;
+        bool tv = false;
+        int collectionId = 0;
+        std::string originalLanguage;
+        std::vector<std::string> genres;
+        std::vector<int> keywords;
+        std::vector<int> directors;
+        std::vector<int> cast;
+        std::vector<int> recommendations;
+        std::vector<int> similar;
+        bool any() const { return tmdbId != 0; }
+    };
+    Result<RecFeatures> recFeatures(const std::string &tconst, bool isTv) const;
+
     // Next-episode air info for a TV series (search/tv -> /tv/{id}.next_episode_to_air). Empty when the
     // show isn't found or has no scheduled next episode (ended / unknown). For the "upcoming" calendar.
     struct NextAir {

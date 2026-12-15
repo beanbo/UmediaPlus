@@ -39,6 +39,15 @@ Item {
     // page kept the empty answer from the first read and showed nothing — see Catalog::revision.
     readonly property var t: Catalog.revision >= 0 ? Catalog.title(tid) : ({})
     readonly property bool isSeries: t.type === "series"
+    MovieCollection {
+        id: films
+        eligible: title.visible && title.t.type === "movie"
+        filmId: title.tid
+        filmName: title.tName
+        year: Number(title.tYear)
+        imdbId: title._imdbId
+        onPlay: entry => { playlist.close(); title.openPlayer(entry) }
+    }
     property int season: 1
     // For a multi-source title the chip shows the chosen offer (or "Авто"); otherwise the title's source.
     property string source: multiSource ? (chosenSrc === "" ? "Авто" : srcLabel(chosenSrc))
@@ -52,15 +61,25 @@ Item {
     // Poster.qml, the detail screen did not, so e.g. «Бэтмен» showed a blank hero. Fetch a TMDB cover
     // by the tconst and use it as the fallback. Keyed on imdbId so deliveries can't cross titles.
     property string _tmdbPoster: ""
-    readonly property string _posterKey: (t.imdbId !== undefined && t.imdbId !== "") ? t.imdbId
+    readonly property string posterKey: (t.imdbId !== undefined && t.imdbId !== "") ? t.imdbId
                                          : (tid + "#" + (t.title !== undefined ? t.title : "") + "|" + (t.year !== undefined ? t.year : 0))
+    readonly property string sourcePoster: t.poster || ""
+    property string failedSourcePoster: ""
+    readonly property string displayPoster: sourcePoster !== failedSourcePoster ? sourcePoster : _tmdbPoster
+    onPosterKeyChanged: { _tmdbPoster = ""; if (visible) _backfillPoster() }
+    onSourcePosterChanged: if (visible) _backfillPoster()
     function _backfillPoster() {
-        _tmdbPoster = ""
         if (typeof Tmdb === "undefined" || !Tmdb.enabled) return
-        if (t.poster !== undefined && t.poster !== "") return
+        if (sourcePoster !== failedSourcePoster && sourcePoster !== "") return
+        if (_tmdbPoster !== "") return
         if ((t.title === undefined || t.title === "") && (t.imdbId === undefined || t.imdbId === "")) return
-        Tmdb.fetchPoster(_posterKey, t.title !== undefined ? t.title : "", t.year !== undefined ? t.year : 0,
+        Tmdb.fetchPoster(posterKey, t.title !== undefined ? t.title : "", t.year !== undefined ? t.year : 0,
                          t.imdbId !== undefined ? t.imdbId : "", isSeries)
+    }
+    function _sourcePosterFailed() {
+        if (sourcePoster === "" || failedSourcePoster === sourcePoster) return
+        failedSourcePoster = sourcePoster
+        _backfillPoster()
     }
     property var contEp: ({ s: 1, e: 1, resume: false })
     property bool inList: false   // is this title in the user's "Моё" watchlist
@@ -170,17 +189,17 @@ Item {
     }
     // TMDB (via the relay) fills ONLY what the gateway left empty: a missing still, or a label that
     // is no name at all («Сверхъестественное s09e01 LostFilm», «Серия 3»). With the gateway up it
-    // usually has nothing to do — the gateway overlays both from its own episode map — and in direct
-    // mode it is the only source. `_tmdbAsked` remembers that this season was asked for, so a rebuild
-    // of `eps` (progress changed) re-applies the cached answer at once.
-    property string _tmdbAsked: ""
+    // usually has nothing to do. Keep its fill-in for the current identity and season so changes to
+    // playback progress can redraw the episode list without dropping its names and stills.
+    property string _episodeMetaKey: ""
+    property var _episodeStills: ({})
+    property var _episodeNames: ({})
     function _fillFromTmdb() {
         if (!isSeries || t.sourceEpisodeOrder || typeof Tmdb === "undefined" || !Tmdb.enabled || eps.length === 0) return
         var gap = false
         for (var i = 0; i < eps.length && !gap; i++)
             gap = (eps[i].still === undefined || eps[i].still === "") || Tmdb.isPlaceholderEpisodeName(eps[i].title || "")
         if (!gap) return
-        _tmdbAsked = tid + "|" + season
         Tmdb.fetchSeasonStills(tid, t.title !== undefined ? t.title : "",
                                t.year !== undefined ? t.year : 0, _imdbId, season)
     }
@@ -413,7 +432,20 @@ Item {
     }
     // A new `eps` rebuilds every episode card (a JS-array model resets the Repeater): only when something in it
     // changed (03.11.2026) — the gateway's season listing and a re-show usually bring the very same list.
-    function _setEps(list) { if (JSON.stringify(list) !== JSON.stringify(eps)) eps = list }
+    function _episodeKey() { return tid + "|" + _imdbId + "|" + season }
+    function _setEps(list) {
+        if (!t.sourceEpisodeOrder && _episodeMetaKey === _episodeKey()) {
+            list = list.map(function(ep) {
+                var patch = {}
+                var still = _episodeStills[ep.n]
+                var name = _episodeNames[ep.n]
+                if (!ep.still && still) patch.still = still
+                if (name && Tmdb.isPlaceholderEpisodeName(ep.title || "")) patch.title = name
+                return Object.keys(patch).length ? Object.assign({}, ep, patch) : ep
+            })
+        }
+        if (JSON.stringify(list) !== JSON.stringify(eps)) eps = list
+    }
     // Coalesced (03.11.2026): opening a title flips `visible` (with the PREVIOUS tid) and then `tid`, which refreshes
     // at once; closing the player flips `visible` and then saves the position (ProgressStore.changed). Each of these
     // refreshed the whole page. Now a re-show or a progress change asks for one deferred refresh, and a tid change
@@ -427,12 +459,7 @@ Item {
         _adoptFromHistory()
         // No episode list for a title with no source (an IMDb discovery hit): whatever the catalog
         // would list there is invented, and every row of it would try to play.
-        _setEps((isSeries && avail) ? mergedEpisodes() : [])
-        // TMDB fill-in is NOT fired from here any more: this runs before the gateway's listing for the
-        // season has landed, and asking TMDB for stills the gateway is about to deliver was the
-        // duplicate work the TV cannot afford. _resolveUmedia → _applySeries decides. Only a season
-        // already asked for is re-applied (the answer is cached — instant, no request).
-        if (_tmdbAsked === tid + "|" + season) _fillFromTmdb()
+        _setEps((isSeries && avail && !_seasonNotFound) ? mergedEpisodes() : [])
         contEp = continueEntry()
         inList = Watchlist.has(tid)
         _wantRefresh()
@@ -461,7 +488,7 @@ Item {
         if (title.visible) { dlDefer.restart(); resolveDefer.restart() }
     }
     // Opened for real (or re-shown): now do the expensive work.
-    onVisibleChanged: if (visible) { DebugRelay.mark("title-open " + tid); _askRefresh(); Qt.callLater(title._refreshSimilar); dlDefer.restart(); resolveDefer.restart(); if (!avail) Wanted.refresh(); loadKids() }
+    onVisibleChanged: if (visible) { DebugRelay.mark("title-open " + tid); _askRefresh(); _backfillPoster(); Qt.callLater(title._refreshSimilar); dlDefer.restart(); resolveDefer.restart(); if (!avail) Wanted.refresh(); loadKids() }
     // The wish button's state follows the gateway's list; while a download for this title runs, ask
     // every few seconds so its percentage moves on screen.
     Connections { target: Wanted; function onChanged() { title._wantRefresh() } }
@@ -473,7 +500,7 @@ Item {
     }
     // Clear eps on every title change so a previous show's episode rows (incl. their TMDB stills)
     // can never linger while the new title's data loads — see the stills-leak fix below.
-    onTidChanged: { _tidSeq++; if (visible) DebugRelay.mark("title-open " + tid); menu = ""; pinPad.opened = false; loadKids(); season = 1; dpad.set(0, 0); eps = []; _umSeasons = 0; _seasonNotFound = false; _tmdbAsked = ""; dlStatus = "none"; _dlLocal = false; refresh(); _backfillPoster(); if (visible) Qt.callLater(title._refreshSimilar); dlDefer.restart(); resolveDefer.restart() }
+    onTidChanged: { _tidSeq++; if (visible) DebugRelay.mark("title-open " + tid); menu = ""; pinPad.opened = false; loadKids(); season = 1; dpad.set(0, 0); eps = []; _umSeasons = 0; _seasonNotFound = false; failedSourcePoster = ""; dlStatus = "none"; _dlLocal = false; refresh(); _backfillPoster(); if (visible) Qt.callLater(title._refreshSimilar); dlDefer.restart(); resolveDefer.restart() }
     // `eps` is computed from `avail` only in refresh()/_applySeries(). Direct mode marks every title
     // without a umedia ref unavailable (a Jellyfin/local series opens with no episodes, rightly); when
     // the PC comes back `avail` turns true, and the list must follow — nothing else recomputes it.
@@ -489,7 +516,7 @@ Item {
     onSeasonChanged: { _seasonNotFound = false; refresh(); resolveDefer.restart() }
     Connections {
         target: typeof Tmdb !== "undefined" ? Tmdb : null
-        function onPosterReady(key, url) { if (key === title._posterKey && url !== "") title._tmdbPoster = url }
+        function onPosterReady(key, url) { if (key === title.posterKey && url !== "") title._tmdbPoster = url }
         function onSeasonStillsReady(titleId, imdbId, s, stills, names) {
             if (title.t.sourceEpisodeOrder) return
             // Provenance-locked: a delivery only applies to the title/imdbId/season it was fetched
@@ -497,28 +524,14 @@ Item {
             // (n=1..8) would swap stills on a fast navigation (e.g. Breaking Bad → Supernatural).
             if (titleId !== title.tid || s !== title.season) return
             if (imdbId !== title._imdbId) return
-            if (title.eps.length === 0) return   // reset window (eps just cleared) — refresh() will re-fetch
-            // FILL-only. A TMDB still goes into an EMPTY slot and never replaces one the gateway
-            // supplied: that one is the gateway's cached proxy URL (…/api/img?u=…), which the TV can
-            // always load, and it is the gateway's pick for the episode — replacing it with any other
-            // URL swapped a known-good image for a second download (covers-map C2). An empty answer
-            // clears nothing either. A name replaces only a label that is no name at all (the umedia
-            // file label, «Серия N»); a Jellyfin/Plex title or a name the gateway overlaid stays.
-            var arr = title.eps.slice()
-            var changed = false
-            for (var i = 0; i < arr.length; i++) {
-                var key = String(arr[i].n), patch = null
-                var u = stills[key]
-                if (u !== undefined && u !== "" && (arr[i].still === undefined || arr[i].still === ""))
-                    patch = { still: u }
-                var nm = (names !== undefined) ? names[key] : undefined
-                if (nm !== undefined && nm !== "" && Tmdb.isPlaceholderEpisodeName(arr[i].title || "")) {
-                    if (patch === null) patch = {}
-                    patch.title = nm
-                }
-                if (patch !== null) { arr[i] = Object.assign({}, arr[i], patch); changed = true }
+            if (title._episodeMetaKey !== title._episodeKey()) {
+                title._episodeMetaKey = title._episodeKey()
+                title._episodeStills = {}
+                title._episodeNames = {}
             }
-            if (changed) title.eps = arr
+            title._episodeStills = Object.assign({}, title._episodeStills, stills)
+            title._episodeNames = Object.assign({}, title._episodeNames, names)
+            title._setEps(title.eps)
         }
     }
     // Only while the page is on screen (perf-audit-2026-11-03 P6), as KidsTitleScreen does: under the
@@ -576,7 +589,8 @@ Item {
             return [top, 2]
         if (isSeries)
             return [top, 2, seasonCount].concat(epRowLens())
-        return similarList.length > 0 ? [top, 2, similarList.length] : [top, 2]
+        const choices = films.available ? 3 : 2
+        return similarList.length > 0 ? [top, choices, similarList.length] : [top, choices]
     }
     function menuItems() {
         if (menu === "source") {
@@ -624,6 +638,7 @@ Item {
             else if (c === listCell) Watchlist.toggle(tid, Catalog.title(tid))
             else if (c === kidsCell && kidsShown) toggleKids()
         } else if (r === 1) {
+            if (c === 2) { playlist.open(); return }
             if (c === 0) menu === "source" ? menu = "" : openMenu("source")
             else menu === "dub" ? menu = "" : openMenu("dub")
         } else if (r === 2 && isSeries) {
@@ -651,6 +666,7 @@ Item {
         var m = { up: Qt.Key_Up, down: Qt.Key_Down, left: Qt.Key_Left,
                   right: Qt.Key_Right, ok: Qt.Key_Return, back: Qt.Key_Escape }
         var k = m[dir]; if (k === undefined) return
+        if (playlist.visible) { playlist.handle(k); return }
         if (pinPad.handleKey({ key: k, isAutoRepeat: false })) return
         if (title.menu !== "") {
             var items = title.menuItems()
@@ -663,6 +679,7 @@ Item {
         dpad.handle(k)
     }
     Keys.onPressed: (e) => {
+        if (playlist.visible) { playlist.handle(e.key); e.accepted = true; return }
         if (pinPad.handleKey(e)) { e.accepted = true; return }
         if (title.menu !== "") {
             var items = title.menuItems()
@@ -682,7 +699,12 @@ Item {
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
         height: 700
         // maxDecodeWidth: a portrait poster sliced to a 1920×700 strip, under a dark overlay (ArtRect).
-        ArtRect { anchors.fill: parent; maxDecodeWidth: 960; c0: title.tG0; c1: title.tG1; angle: title.tGa - 20; grain: 0.07; vignette: 0.32; posterUrl: (title.t.poster !== undefined && title.t.poster !== "") ? title.t.poster : title._tmdbPoster }
+        ArtRect {
+            anchors.fill: parent; maxDecodeWidth: 960; c0: title.tG0; c1: title.tG1
+            angle: title.tGa - 20; grain: 0.07; vignette: 0.32
+            posterUrl: title.displayPoster
+            onLoadFailed: title._sourcePosterFailed()
+        }
         Rectangle {
             anchors.fill: parent
             gradient: Gradient {
@@ -742,7 +764,11 @@ Item {
             Rectangle {
                 width: 252; height: 378; radius: 18; clip: true
                 border.color: Qt.rgba(1, 1, 1, 0.08)
-                ArtRect { anchors.fill: parent; c0: title.tG0; c1: title.tG1; angle: title.tGa; posterUrl: (title.t.poster !== undefined && title.t.poster !== "") ? title.t.poster : title._tmdbPoster }
+                ArtRect {
+                    anchors.fill: parent; c0: title.tG0; c1: title.tG1; angle: title.tGa
+                    posterUrl: title.displayPoster
+                    onLoadFailed: title._sourcePosterFailed()
+                }
                 Rectangle {
                     anchors.fill: parent
                     gradient: Gradient {
@@ -894,6 +920,15 @@ Item {
                             focused: title.isFoc(1, 1)
                             onHoverEntered: dpad.set(1, 1)
                             onClicked: { dpad.set(1, 1); title.menu === "dub" ? title.menu = "" : title.openMenu("dub") }
+                        }
+                        SelectChip {
+                            visible: films.available
+                            label: "Коллекция"
+                            value: "Все фильмы  ·  " + films.parts.length
+                            icon: "listPlus"; accentValue: true
+                            focused: title.isFoc(1, 2)
+                            onHoverEntered: dpad.set(1, 2)
+                            onClicked: { dpad.set(1, 2); playlist.open() }
                         }
                         Row {
                             anchors.verticalCenter: parent.verticalCenter
@@ -1089,11 +1124,12 @@ Item {
                                 Rectangle {
                                     width: 208; height: 117; radius: 11; clip: true
                                     anchors.verticalCenter: parent.verticalCenter
-                                    ArtRect { anchors.fill: parent; c0: title.tG0; c1: title.tG1; angle: ep.modelData.ga !== undefined ? ep.modelData.ga : 120
-                                        // Prefer this episode's own TMDB still; fall back to its poster, then the show poster.
-                                        posterUrl: ep.concealed ? "" : (ep.modelData.still !== undefined && ep.modelData.still !== "") ? ep.modelData.still
-                                                 : (ep.modelData.poster !== undefined && ep.modelData.poster !== "") ? ep.modelData.poster
-                                                 : ((title.t.poster !== undefined && title.t.poster !== "") ? title.t.poster : title._tmdbPoster) }
+                                    ArtRect {
+                                        anchors.fill: parent; c0: title.tG0; c1: title.tG1
+                                        angle: ep.modelData.ga !== undefined ? ep.modelData.ga : 120
+                                        posterUrl: ep.concealed ? "" : ep.modelData.still || ""
+                                        fallbackUrls: ep.concealed ? [] : [ep.modelData.poster || "", title.displayPoster]
+                                    }
                                     Rectangle { anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.25) }
                                     Rectangle {
                                         anchors.centerIn: parent; width: 46; height: 46; radius: 23
@@ -1161,6 +1197,8 @@ Item {
             }
         }
     }
+
+    MoviePlaylist { id: playlist; anchors.fill: parent; z: 400; movies: films }
 
     // «Разрешить детям» / «Скрыть от детей»: the kids PIN.
     PinPad { id: pinPad; anchors.fill: parent; z: 500 }

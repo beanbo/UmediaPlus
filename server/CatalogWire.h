@@ -162,7 +162,8 @@ inline void appendKey(std::string &out, const std::string &k) {
 // < 0 = leave it as it is; `homeRows` = the composed shelves; `dropEpisodes` = the episode trees left out.
 template <class AgeOf>
 std::string dumpCatalogView(const nlohmann::json &doc, const nlohmann::json &homeRows,
-                            const std::set<std::string> &dropEpisodes, AgeOf &&ageOf) {
+                            const std::set<std::string> &dropEpisodes, AgeOf &&ageOf,
+                            const nlohmann::json &extraTitles = nlohmann::json()) {
     using catalog_detail::appendDump;
     using catalog_detail::appendKey;
     std::string out;
@@ -194,6 +195,22 @@ std::string dumpCatalogView(const nlohmann::json &doc, const nlohmann::json &hom
                     appendDump(out, stamped);
                 } else {
                     appendDump(out, t.value());
+                }
+            }
+            if (extraTitles.is_object()) {
+                for (auto t = extraTitles.begin(); t != extraTitles.end(); ++t) {
+                    if (v.contains(t.key())) continue;   // never overwrite a snapshot title
+                    if (!f) out += ',';
+                    f = false;
+                    appendKey(out, t.key());
+                    const int age = ageOf(t.key(), t.value());
+                    if (age >= 0) {
+                        nlohmann::json stamped = t.value();
+                        stamped["age"] = std::to_string(age) + "+";
+                        appendDump(out, stamped);
+                    } else {
+                        appendDump(out, t.value());
+                    }
                 }
             }
             out += '}';

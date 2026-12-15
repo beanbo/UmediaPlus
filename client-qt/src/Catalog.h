@@ -69,7 +69,8 @@ public:
     // umedia film matcher looks it up (its memo, else one live umedia search: /api/title/resolve); when it
     // is there the in-memory card turns playable at once (available, source, umedia's cover when the card
     // has none). Answers through titleResolved(id, available); asynchronous, never blocks.
-    Q_INVOKABLE void requestResolve(const QString &id);
+    Q_INVOKABLE void requestResolve(const QString &id, const QString &requestKey = {});
+    Q_INVOKABLE QString movieIdFor(const QString &imdbId) const;
 
     // Pull the gateway's projection again NOW (asynchronous; a byte-identical answer changes nothing).
     // For an event that is known to have changed it — a «Желаемое» download landing on the HDD
@@ -187,6 +188,7 @@ signals:
     void downloadStatusReady(const QString &id, int s, int e, const QString &status);
     // Answer to requestResolve(): available = the card plays now (it was patched in memory).
     void titleResolved(const QString &id, bool available);
+    void movieSourceReady(const QString &requestKey, const QString &id, bool available);
     void revisionChanged();
     void originChanged();
     void playerOnScreenChanged();

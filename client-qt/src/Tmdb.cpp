@@ -163,18 +163,14 @@ void Tmdb::getJson(const QString &url, std::function<void(const QJsonObject &, b
     req.setTransferTimeout(15000);
     QNetworkReply *reply = m_nam->get(req);
     QObject::connect(reply, &QNetworkReply::finished, this, [reply, cb]() {
-        QJsonObject obj;
-        bool ok = false;
-        if (reply->error() == QNetworkReply::NoError) {
-            const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-            if (doc.isObject()) { obj = doc.object(); ok = true; }
-        } else if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 404) {
-            // A definitive "no such thing" (the relay passes TMDB's 404 through as 404, and network
-            // trouble as 5xx): an answer, so it may be cached as a negative.
-            ok = true;
-        }
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        const QJsonObject obj = doc.object();
+        const bool notFound = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 404
+            && obj.value(QStringLiteral("status_code")).toInt() == 34;
+        // A proxy's empty or HTML 404 must not be cached as a definitive TMDB answer.
+        const bool ok = doc.isObject() && (reply->error() == QNetworkReply::NoError || notFound);
         reply->deleteLater();
-        cb(obj, ok);
+        cb(ok ? obj : QJsonObject(), ok);
     });
 }
 
@@ -355,22 +351,42 @@ void Tmdb::fetchSeasonStills(const QString &titleId, const QString &title, int y
         if (tvId <= 0) { settle(QVariantMap(), QVariantMap(), ok); return; }
         // language=ru-RU: the same request that carries the stills also carries the Russian episode
         // names, which is what turns «Сверхъестественное s09e01 LostFilm» into «Я думаю, я смогу».
-        const QString url = apiUrl(QStringLiteral("/tv/") + QString::number(tvId) + QStringLiteral("/season/")
-                                   + QString::number(season), {{QStringLiteral("language"), QStringLiteral("ru-RU")}});
-        getJson(url, [this, settle](const QJsonObject &o, bool gok) {
+        const QString path = QStringLiteral("/tv/") + QString::number(tvId) + QStringLiteral("/season/")
+            + QString::number(season);
+        getJson(apiUrl(path, {{QStringLiteral("language"), QStringLiteral("ru-RU")}}),
+                [this, path, settle](const QJsonObject &o, bool ok) {
             QVariantMap stills, names;
-            for (const QJsonValue &v : o.value(QStringLiteral("episodes")).toArray()) {
+            QSet<QString> episodeNumbers;
+            const auto episodes = o.value(QStringLiteral("episodes"));
+            for (const QJsonValue &v : episodes.toArray()) {
                 const QJsonObject e = v.toObject();
                 const int n = e.value(QStringLiteral("episode_number")).toInt(-1);
                 if (n < 0) continue;
+                const QString number = QString::number(n);
+                episodeNumbers.insert(number);
                 const QString sp = e.value(QStringLiteral("still_path")).toString();
                 if (!sp.isEmpty())
-                    stills.insert(QString::number(n), m_img + QStringLiteral("/w300") + sp);
+                    stills.insert(number, m_img + QStringLiteral("/w300") + sp);
                 const QString nm = e.value(QStringLiteral("name")).toString().trimmed();
                 if (!isPlaceholderEpisodeName(nm))
-                    names.insert(QString::number(n), nm);
+                    names.insert(number, nm);
             }
-            settle(stills, names, gok);
+            if (episodeNumbers.size() == names.size()) {
+                settle(stills, names, ok && (episodes.isArray() || o.value(QStringLiteral("status_code")).toInt() == 34));
+                return;
+            }
+            getJson(apiUrl(path, {{QStringLiteral("language"), QStringLiteral("en-US")}}),
+                    [settle, stills, names, episodeNumbers](const QJsonObject &fallback, bool fallbackOk) mutable {
+                const auto episodes = fallback.value(QStringLiteral("episodes"));
+                for (const QJsonValue &v : episodes.toArray()) {
+                    const QJsonObject e = v.toObject();
+                    const QString number = QString::number(e.value(QStringLiteral("episode_number")).toInt(-1));
+                    if (!episodeNumbers.contains(number) || names.contains(number)) continue;
+                    const QString name = e.value(QStringLiteral("name")).toString().trimmed();
+                    if (!isPlaceholderEpisodeName(name)) names.insert(number, name);
+                }
+                settle(stills, names, fallbackOk && (episodes.isArray() || fallback.value(QStringLiteral("status_code")).toInt() == 34));
+            });
         });
     });
 }
@@ -517,5 +533,121 @@ void Tmdb::fetchPersonCredits(const QString &key, int personId)
         if (credits.size() > 30) credits = credits.mid(0, 30);
         m_creditsCache.insert(personId, credits);
         emit personCreditsReady(key, credits, true);
+    }, QNetworkRequest::HighPriority);
+}
+
+// Movie parts have TMDB ids, whereas playback and progress use a catalog id or imdb_tt….
+// Never bind a search result by popularity alone: history and voice can carry a bare source URL.
+void Tmdb::fetchMovieCollection(const QString &key, const QString &title, int year, const QString &imdbId)
+{
+    if (!enabled()) return;
+    static const QRegularExpression tconst(QStringLiteral("^tt[0-9]{7,10}$"));
+    const QString tc = tconst.match(imdbId).hasMatch() ? imdbId : QString();
+    const QString name = matchKey(title);
+    if (tc.isEmpty() && (name.isEmpty() || year <= 0)) return;
+    const QString identity = tc.isEmpty() ? name + "|" + QString::number(year) : tc;
+    if (m_movieIds.contains(identity)) {
+        loadMovieCollection(key, m_movieIds.value(identity), tc);
+        return;
+    }
+    const QString url = tc.isEmpty()
+        ? apiUrl("/search/movie", {{"query", title}, {"year", QString::number(year)}, {"language", "ru-RU"}})
+        : apiUrl("/find/" + tc, {{"external_source", "imdb_id"}, {"language", "ru-RU"}});
+    getJson(url, [this, key, tc, identity, name, year](const QJsonObject &obj, bool ok) {
+        QSet<int> hits;
+        for (const auto &v : obj.value(tc.isEmpty() ? "results" : "movie_results").toArray()) {
+            const auto part = v.toObject();
+            if (tc.isEmpty() && (part.value("release_date").toString().left(4).toInt() != year
+                || (matchKey(part.value("title").toString()) != name
+                    && matchKey(part.value("original_title").toString()) != name))) continue;
+            const int id = part.value("id").toInt();
+            if (id > 0) hits.insert(id);
+        }
+        if (!ok || hits.size() != 1) { emit movieCollectionReady(key, {}); return; }
+        const int movieId = *hits.cbegin();
+        m_movieIds.insert(identity, movieId);
+        loadMovieCollection(key, movieId, tc);
+    });
+}
+
+void Tmdb::loadMovieCollection(const QString &key, int movieId, const QString &expectedImdb)
+{
+    if (m_movieCollections.contains(movieId)) {
+        emit movieCollectionReady(key, m_movieCollections.value(movieId));
+        return;
+    }
+    getJson(apiUrl("/movie/" + QString::number(movieId), {{"language", "ru-RU"}}),
+            [this, key, movieId, expectedImdb](const QJsonObject &film, bool ok) {
+        const QString tc = film.value("imdb_id").toString();
+        if (!ok || film.value("id").toInt() != movieId || (!expectedImdb.isEmpty() && expectedImdb != tc)) {
+            emit movieCollectionReady(key, {});
+            return;
+        }
+        if (!tc.isEmpty()) { m_movieImdb.insert(movieId, tc); m_movieIds.insert(tc, movieId); }
+        const auto group = film.value("belongs_to_collection");
+        const int groupId = group.toObject().value("id").toInt();
+        if (groupId <= 0) {
+            if (group.isNull()) m_movieCollections.insert(movieId, {});
+            emit movieCollectionReady(key, {});
+            return;
+        }
+        getJson(apiUrl("/collection/" + QString::number(groupId), {{"language", "ru-RU"}}),
+                [this, key, groupId, movieId](const QJsonObject &obj, bool success) {
+            if (!success || obj.value("id").toInt() != groupId) { emit movieCollectionReady(key, {}); return; }
+            QVariantList parts;
+            QSet<int> seen;
+            const auto today = QDate::currentDate();
+            for (const auto &p : obj.value("parts").toArray()) {
+                const auto part = p.toObject();
+                const int id = part.value("id").toInt();
+                const QString date = part.value("release_date").toString();
+                const auto premiere = QDate::fromString(date, Qt::ISODate);
+                const QString orig = part.value("original_title").toString();
+                QString name = part.value("title").toString().trimmed();
+                if (name.isEmpty()) name = orig;
+                if (id <= 0 || seen.contains(id) || name.isEmpty() || !premiere.isValid() || premiere > today
+                    || part.value("media_type").toString("movie") != "movie" || part.value("adult").toBool()
+                    || part.value("video").toBool()) continue;
+                seen.insert(id);
+                const QString path = part.value("poster_path").toString();
+                // Store only public image URLs. The image loader routes them through the relay when needed.
+                const QString poster = path.startsWith('/') ? "https://image.tmdb.org/t/p/w342" + path : QString();
+                parts.append(QVariantMap{{"movieId", id}, {"title", name}, {"origTitle", orig},
+                    {"year", premiere.year()}, {"date", date}, {"poster", poster},
+                    {"desc", part.value("overview").toString()}, {"type", "movie"}});
+            }
+            if (parts.size() < 2 || !seen.contains(movieId)) { emit movieCollectionReady(key, {}); return; }
+            std::stable_sort(parts.begin(), parts.end(), [](const QVariant &a, const QVariant &b) {
+                return a.toMap().value("date").toString() < b.toMap().value("date").toString();
+            });
+            QString name = obj.value("name").toString();
+            name.remove(QRegularExpression(QStringLiteral(R"(\s*\((Коллекция|Collection)\)$)"),
+                                           QRegularExpression::CaseInsensitiveOption));
+            for (qsizetype i = 0; i < parts.size(); ++i) {
+                const int id = parts[i].toMap().value("movieId").toInt();
+                m_movieCollections.insert(id, {{"name", name}, {"parts", parts}, {"index", int(i)}});
+            }
+            emit movieCollectionReady(key, m_movieCollections.value(movieId));
+        });
+    });
+}
+
+void Tmdb::fetchMovieIdentity(const QString &key, int movieId)
+{
+    if (m_movieImdb.contains(movieId)) {
+        emit movieIdentityReady(key, movieId, m_movieImdb.value(movieId));
+        return;
+    }
+    getJson(apiUrl("/movie/" + QString::number(movieId), {{"language", "ru-RU"}}),
+            [this, key, movieId](const QJsonObject &film, bool ok) {
+        const QString tc = film.value("imdb_id").toString();
+        static const QRegularExpression tconst(QStringLiteral("^tt[0-9]{7,10}$"));
+        if (!ok || film.value("id").toInt() != movieId || !tconst.match(tc).hasMatch()) {
+            emit movieIdentityReady(key, movieId, {});
+            return;
+        }
+        m_movieImdb.insert(movieId, tc);
+        m_movieIds.insert(tc, movieId);
+        emit movieIdentityReady(key, movieId, tc);
     }, QNetworkRequest::HighPriority);
 }

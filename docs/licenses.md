@@ -14,6 +14,6 @@
 | Manrope | SIL Open Font License. [Текст лицензии и авторство](../licenses/Manrope-OFL.txt) |
 | Three.js | MIT. Авторство и уведомление сохранены в исходнике сцены. [Three.js](https://github.com/mrdoob/three.js) |
 | MinGW-w64 и GCC runtime для Windows | MinGW 13.1.0 из Qt Tools, [исходники GCC 13.1](https://ftp.gnu.org/gnu/gcc/gcc-13.1.0/) и [MinGW-w64](https://www.mingw-w64.org/downloads/) |
-| Дополнения YouTube и подготовка серий | По выбору пользователя загружаются [yt-dlp 2026.11.23](https://github.com/yt-dlp/yt-dlp/tree/2026.11.23), [Deno 2.9.8](https://github.com/denoland/deno/tree/v2.9.8) и [PyAV 18.1.0](https://pypi.org/project/av/18.1.0/). |
+| Дополнения YouTube, подготовка серий и распознавание треков | По выбору пользователя загружаются [yt-dlp 2026.11.23](https://github.com/yt-dlp/yt-dlp/tree/2026.11.23), [Deno 2.9.8](https://github.com/denoland/deno/tree/v2.9.8), [PyAV 18.1.0](https://pypi.org/project/av/18.1.0/) и [shazamio 0.9.0](https://github.com/shazamio/ShazamIO) (MIT). Тексты песен запрашиваются через [LRCLIB](https://lrclib.net/). |
 
 TMDB и логотип TMDB принадлежат их владельцам. This product uses the TMDB API but is not endorsed or certified by TMDB. [TMDB](https://www.themoviedb.org/)
