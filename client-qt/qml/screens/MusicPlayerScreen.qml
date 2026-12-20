@@ -932,7 +932,7 @@ Item {
     }
     // Трой's second batch (Main.qml voiceMedia → Haiku::mediaCommand): «что за песня», «запомни эту
     // песню», «сколько осталось» — what his card needs to draw the answer, {handled, ok, done, …}.
-    function voiceExtra(cmd, ms, target, dir, rate) {
+    function voiceExtra(cmd, ms, target, dir, rate, gen) {
         var r = { handled: true, ok: true, done: cmd }
         if (cmd === "song") {
             r.title = player.trackTitle

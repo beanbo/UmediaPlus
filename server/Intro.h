@@ -43,6 +43,7 @@ class IntroIndex {
 public:
     static constexpr int kMaxSiblingsSeen = 3;   // compared with this many siblings = final
     static constexpr int kSiblingsPerRun = 6;    // how many siblings one run gets to look at
+    static constexpr int kDetectorVersion = 2;   // matches tools/detect_intro.py DETECTOR_VERSION
 
     struct Entry {
         std::string key, id, status, error;      // status: queued | running | ready | none | error
@@ -60,7 +61,7 @@ public:
         nlohmann::json segments;                 // object; empty when nothing was found
         int siblings = 0;
         long long durationMs = 0;
-        int version = 1;
+        int version = kDetectorVersion;
         std::string error;                       // or the detector's reason when nothing was found
     };
 
@@ -250,8 +251,9 @@ private:
         if (st == "error") return en.attempts < 3;
         if (st == "ready" || st == "none") {
             if (!en.hashed) return en.attempts < 3;                      // never got hashed: try again
-            if (en.siblings >= kMaxSiblingsSeen) return false;           // another opinion changes nothing
             const int avail = static_cast<int>(siblingsLocked(en.key, kSiblingsPerRun).size());
+            if (en.version < kDetectorVersion && avail > 0) return true; // detector upgraded: cheap re-compare
+            if (en.siblings >= kMaxSiblingsSeen) return false;           // another opinion changes nothing
             return avail > en.siblings;                                  // a new sibling stream appeared
         }
         return true;   // unknown status in a hand-edited manifest: look again

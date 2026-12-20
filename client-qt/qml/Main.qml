@@ -312,6 +312,21 @@ Window {
         win.titleId = ref
         win.screen = "player"
     }
+    function playTrailer(item) {
+        if (!item || !item.id) return
+        ++playlistGeneration; playlistLoading = false
+        playlistPlayback = null
+        var ref = "ytv_" + item.id, title = String(item.title || "Трейлер"), poster = String(item.poster || "")
+        Catalog.rememberTitle({ id: ref, title: title, poster: poster, type: "movie", source: "YouTube" })
+        win.searchOpen = false
+        win.pip = false
+        win.playerReturn = "title"
+        // noSave + trailer: never pollutes «Продолжить» or overwrites win.titleId, so Back / end returns to the show.
+        win.playerEntry = { id: ref, s: 0, e: 0, title: title, poster: poster, type: "movie",
+                            youtube: true, noSave: true, trailer: true, channel: item.channel || "",
+                            trailerFallbacks: item.fallbacks || [] }
+        win.screen = "player"
+    }
     // Where a YouTube video goes on from (the owner, 10.11.2026: «не восстанавливается позиция… в обычном YouTube и
     // даже в SmartTube это работает»). The account's red bar (item.watched, percent of item.duration — whatever
     // device it was watched on, this TV included) against this TV's own exact position: a bar that differs from
@@ -596,6 +611,21 @@ Window {
     property var lastVoiceSeek: null
     function voiceMedia(cmd, ms, target, dir, rate, gen, followUp) {
         var p = playerLoader.item
+        if (cmd === "autoSkip") {
+            if (playerLoader.active && p && !win.ambientOn && typeof p.voiceExtra === "function") {
+                var ax = p.voiceExtra(cmd, ms || 0, target || "", dir || 0, rate || 0)
+                if (ax && ax.handled) { ax.music = p.isMusicPlayer === true; return ax }
+            }
+            if (win.screen === "title" && !win.audioTitle && !KidsMode.active && win.titleId !== "") {
+                var tt = Catalog.title(win.titleId) || {}
+                if (tt.type === "series") {
+                    var nextOn = dir > 0 ? true : dir < 0 ? false : !Settings.skipIntroFor(win.titleId)
+                    Settings.setShowSkipIntro(win.titleId, nextOn)
+                    return { handled: true, ok: true, done: "autoSkip", on: nextOn, label: String(tt.title || "") }
+                }
+            }
+            return { handled: true, ok: false, done: "autoSkip", label: "Откройте сериал, чтобы настроить автоперемотку" }
+        }
         if (cmd === "sponsor") {
             if (!playerLoader.active || !p || win.ambientOn || p.isClip !== true)
                 return { handled: true, label: "Откройте ролик YouTube в UmediaPlus" }
@@ -758,7 +788,7 @@ Window {
         })
         var ret = win.playerReturn
         var film = !!p && p.isSeries === false && p.isMusicPlayer !== true && p.ambient !== true
-        if (ret === "title" && film && !KidsMode.active && !win.audioTitle && String(e.id) === win.titleId) {
+        if (ret === "title" && film && !e.trailer && !KidsMode.active && !win.audioTitle && String(e.id) === win.titleId) {
             win.screen = "home"
             const restore = win.titleFromSearch && !win.pip
             win.titleFromSearch = false
@@ -1293,7 +1323,7 @@ Window {
         return ["noop", "screensaver", "haiku", "screen", "troydemo", "troyglyph", "troysay", "troyenroll",
                 "micprobe", "micwatch", "micstop", "remember", "apps", "sysprobe", "showask", "art", "artask",
                 "kv3dask", "kv3dres", "kv3dkey",
-                "stop", "playpause", "seek", "vol", "next"].indexOf(action) >= 0
+                "stop", "playpause", "seek", "vol", "next", "autoSkip"].indexOf(action) >= 0
     }
 
     Connections {
@@ -1383,6 +1413,19 @@ Window {
             // link to the PC Трой says «Нужна связь с ПК». Same as Settings → «Голоса».
             else if (action === "troyenroll")
                 Haiku.enroll(arg && typeof arg === "object" ? arg : {})
+            // Per-series auto-skip toggle from remote: {id?, enabled: true|false}.
+            else if (action === "autoSkip") {
+                var asArg = (arg && typeof arg === "object") ? arg : { enabled: String(arg) === "on" || arg === true }
+                var asId = String(asArg.id || "")
+                if (asId === "" && hasPlayer && p.entry && p.entry.id) asId = String(p.entry.id)
+                if (asId === "" && win.screen === "title" && !win.audioTitle) asId = String(win.titleId || "")
+                if (asId !== "") {
+                    var asOn = asArg.enabled !== undefined ? (asArg.enabled === true) : !Settings.skipIntroFor(asId)
+                    Settings.setShowSkipIntro(asId, asOn)
+                    if (hasPlayer && typeof p.toast === "function" && p.entry && String(p.entry.id || "") === asId)
+                        p.toast(asOn ? "Автопропуск включён для этого сериала" : "Автопропуск выключен для этого сериала")
+                }
+            }
             // Kids mode from Home Assistant or the phone: {on: true|false, req}. Leaving needs no PIN on this
             // path — the phone and HA are the grown-ups' devices. Answered with troy_kids {req, ok, active}.
             else if (action === "kids") {
@@ -1843,6 +1886,7 @@ Window {
                 onOpenPlayer: (entry) => { win.pip = false; win.playerReturn = "title"; win.playerEntry = entry; win.titleId = entry.id; win.screen = "player" }
                 onOpenTitle: (id) => win.titleId = id   // similar-shelf navigation stays on this screen
                 onOpenWanted: (id) => win.openWanted(id, "title")
+                onOpenTrailer: (item) => win.playTrailer(item)
             }
         }
 

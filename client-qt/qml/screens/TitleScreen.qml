@@ -4,11 +4,15 @@ import App
 Item {
     id: title
     focus: true
+    // Hidden TitleScreen must not expose dozens of off-screen episode cards to Android Accessibility
+    // (QAccessibleQuickWindow::rootItems stalled the GUI thread on 65-ep seasons right as PlayerScreen opened).
+    Accessible.ignored: !title.visible
 
     signal back()
     signal openPlayer(var entry)
     signal openTitle(string id)
     signal openWanted(string id)   // «Желаемое» with this title in focus (its download is under way)
+    signal openTrailer(var item)   // YouTube trailer from TMDB (plays in PlayerScreen with noSave: true)
 
     property string tid: "breakingbad"
     // Assigning `undefined` to a string property is REFUSED by Qt — it logs a warning and leaves the
@@ -27,6 +31,40 @@ Item {
     readonly property string tAge:     (t.age     !== undefined) ? t.age : ""
     readonly property string tRuntime: (t.runtime !== undefined) ? t.runtime : ""
     readonly property string tDesc:    (t.desc    !== undefined) ? t.desc : ""
+    property string _seriesOverview: ""
+    property string _trailerKey: ""
+    property string _trailerTitle: ""
+    property string _trailerLang: ""
+    property var _trailers: []
+    readonly property string seriesInfoKey: isSeries ? (_imdbId !== "" ? _imdbId : posterKey) : ""
+    readonly property string displayDesc: {
+        if (isSeries && _seriesOverview !== ""
+                && (tDesc === "" || (typeof Tmdb !== "undefined" && Tmdb.isStubDescription(tDesc))))
+            return _seriesOverview
+        return tDesc
+    }
+    onSeriesInfoKeyChanged: if (visible) _fetchSeriesInfo()
+    function _fetchSeriesInfo() {
+        if (!isSeries || typeof Tmdb === "undefined" || !Tmdb.enabled) return
+        if (seriesInfoKey === "") return
+        if ((t.title === undefined || t.title === "") && _imdbId === "") return
+        Tmdb.fetchSeriesInfo(seriesInfoKey, t.title !== undefined ? t.title : "",
+                             t.year !== undefined ? t.year : 0, _imdbId)
+    }
+    function watchTrailer() {
+        if (!hasTrailer) return
+        var fallbacks = []
+        for (var i = 0; i < _trailers.length; i++) {
+            var tr = _trailers[i]
+            if (tr && tr.key && String(tr.key) !== _trailerKey)
+                fallbacks.push({ key: String(tr.key), title: String(tr.title || ""), lang: String(tr.lang || "") })
+        }
+        openTrailer({ id: _trailerKey,
+                      title: tName !== "" ? (tName + " — Трейлер") : "Трейлер",
+                      poster: displayPoster,
+                      channel: _trailerTitle,
+                      fallbacks: fallbacks })
+    }
     // Gradient placeholder. Same failure, uglier: an undefined colour leaves the PREVIOUS card's
     // colours, and an undefined angle makes `ga - 20` NaN, which takes ArtRect's canvas down with
     // «createLinearGradient(): Incorrect arguments» — so the placeholder does not draw at all.
@@ -213,7 +251,9 @@ Item {
     readonly property bool avail: t.available === undefined || t.available === true   // IMDb-discovery titles with no source are not playable
     // «Скачать» (an offline copy on the PC) means nothing for a title that already plays FROM the PC's HDD.
     readonly property bool canDl: avail && t.source !== "local"
-    readonly property int listCell: avail ? (canDl ? 3 : 2) : 1   // the «В список» button's place in row 0
+    readonly property bool hasTrailer: isSeries && _trailerKey !== "" && !KidsMode.active && !UmediaDirect.active && AudioTools.available
+    readonly property int trailerCell: avail ? (canDl ? 3 : 2) : 1
+    readonly property int listCell: (avail ? (canDl ? 3 : 2) : 1) + (hasTrailer ? 1 : 0)   // the «В список» button's place in row 0
     // Kids mode (docs/27-kids-mode.md, the plan's mockup 8): what the child sees of this title — «Можно детям» (allowed
     // by a grown-up or by the rule) or «Разрешить детям» — after «В список»; OK changes it with the kids PIN. Shown
     // once there is a kids profile and the gateway knows the title.
@@ -430,8 +470,50 @@ Item {
             return
         }
     }
-    // A new `eps` rebuilds every episode card (a JS-array model resets the Repeater): only when something in it
-    // changed (03.11.2026) — the gateway's season listing and a re-show usually bring the very same list.
+    // A new `eps` used to rebuild every episode card via Repeater(JS array). Now `epModel` (ListModel) is
+    // patched in-place on progress/TMDB updates and only synced while this screen is visible — zero delegate
+    // churn on return from PlayerScreen or when TMDB stills land during playback.
+    ListModel { id: epModel }
+    property bool _epModelDirty: false
+    function _syncEpModel(list) {
+        var n = list ? list.length : 0
+        function rowObj(ep) {
+            return {
+                epN: ep.n !== undefined ? Number(ep.n) : 0,
+                epTitle: ep.title !== undefined ? String(ep.title) : "",
+                epDur: ep.dur !== undefined ? String(ep.dur) : "",
+                epStill: ep.still !== undefined ? String(ep.still) : "",
+                epPoster: ep.poster !== undefined ? String(ep.poster) : "",
+                epOverview: String(ep.overview || ep.desc || ""),
+                epWatched: ep.watched === true,
+                epCurrent: ep.current === true,
+                epProgress: ep.progress !== undefined ? Number(ep.progress) : 0,
+                epGa: ep.ga !== undefined ? Number(ep.ga) : 120
+            }
+        }
+        var sameOrder = epModel.count === n
+        for (var i = 0; sameOrder && i < n; i++) {
+            if (epModel.get(i).epN !== Number(list[i].n || 0)) sameOrder = false
+        }
+        if (sameOrder) {
+            var keys = ["epTitle", "epDur", "epStill", "epPoster", "epOverview", "epWatched", "epCurrent", "epProgress", "epGa"]
+            for (var j = 0; j < n; j++) {
+                var cur = epModel.get(j)
+                var nxt = rowObj(list[j])
+                for (var k = 0; k < keys.length; k++) {
+                    var key = keys[k]
+                    if (cur[key] !== nxt[key]) epModel.setProperty(j, key, nxt[key])
+                }
+            }
+            return
+        }
+        if (epModel.count > n) epModel.remove(n, epModel.count - n)
+        for (var m = 0; m < n; m++) {
+            var o = rowObj(list[m])
+            if (m < epModel.count) epModel.set(m, o)
+            else epModel.append(o)
+        }
+    }
     function _episodeKey() { return tid + "|" + _imdbId + "|" + season }
     function _setEps(list) {
         if (!t.sourceEpisodeOrder && _episodeMetaKey === _episodeKey()) {
@@ -444,7 +526,14 @@ Item {
                 return Object.keys(patch).length ? Object.assign({}, ep, patch) : ep
             })
         }
-        if (JSON.stringify(list) !== JSON.stringify(eps)) eps = list
+        if (JSON.stringify(list) !== JSON.stringify(eps)) {
+            eps = list
+            _epModelDirty = true
+        }
+        if (title.visible && _epModelDirty) {
+            _epModelDirty = false
+            _syncEpModel(eps)
+        }
     }
     // Coalesced (03.11.2026): opening a title flips `visible` (with the PREVIOUS tid) and then `tid`, which refreshes
     // at once; closing the player flips `visible` and then saves the position (ProgressStore.changed). Each of these
@@ -485,10 +574,10 @@ Item {
             if (!isNaN(s) && s > 0) season = s
         }
         refresh(); _backfillPoster()
-        if (title.visible) { dlDefer.restart(); resolveDefer.restart() }
+        if (title.visible) { _fetchSeriesInfo(); dlDefer.restart(); resolveDefer.restart() }
     }
     // Opened for real (or re-shown): now do the expensive work.
-    onVisibleChanged: if (visible) { DebugRelay.mark("title-open " + tid); _askRefresh(); _backfillPoster(); Qt.callLater(title._refreshSimilar); dlDefer.restart(); resolveDefer.restart(); if (!avail) Wanted.refresh(); loadKids() }
+    onVisibleChanged: if (visible) { DebugRelay.mark("title-open " + tid); _askRefresh(); _backfillPoster(); _fetchSeriesInfo(); Qt.callLater(title._refreshSimilar); dlDefer.restart(); resolveDefer.restart(); if (!avail) Wanted.refresh(); loadKids() }
     // The wish button's state follows the gateway's list; while a download for this title runs, ask
     // every few seconds so its percentage moves on screen.
     Connections { target: Wanted; function onChanged() { title._wantRefresh() } }
@@ -500,7 +589,7 @@ Item {
     }
     // Clear eps on every title change so a previous show's episode rows (incl. their TMDB stills)
     // can never linger while the new title's data loads — see the stills-leak fix below.
-    onTidChanged: { _tidSeq++; if (visible) DebugRelay.mark("title-open " + tid); menu = ""; pinPad.opened = false; loadKids(); season = 1; dpad.set(0, 0); eps = []; _umSeasons = 0; _seasonNotFound = false; failedSourcePoster = ""; dlStatus = "none"; _dlLocal = false; refresh(); _backfillPoster(); if (visible) Qt.callLater(title._refreshSimilar); dlDefer.restart(); resolveDefer.restart() }
+    onTidChanged: { _tidSeq++; if (visible) DebugRelay.mark("title-open " + tid); menu = ""; pinPad.opened = false; loadKids(); season = 1; dpad.set(0, 0); eps = []; epModel.clear(); _epModelDirty = false; epGrid.contentY = 0; _umSeasons = 0; _seasonNotFound = false; failedSourcePoster = ""; _seriesOverview = ""; _trailerKey = ""; _trailerTitle = ""; _trailerLang = ""; _trailers = []; dlStatus = "none"; _dlLocal = false; refresh(); _backfillPoster(); if (visible) { _fetchSeriesInfo(); Qt.callLater(title._refreshSimilar) } dlDefer.restart(); resolveDefer.restart() }
     // `eps` is computed from `avail` only in refresh()/_applySeries(). Direct mode marks every title
     // without a umedia ref unavailable (a Jellyfin/local series opens with no episodes, rightly); when
     // the PC comes back `avail` turns true, and the list must follow — nothing else recomputes it.
@@ -513,10 +602,21 @@ Item {
         if (want && _seasonNotFound) return     // a confirmed-empty season stays empty
         refresh()
     }
-    onSeasonChanged: { _seasonNotFound = false; refresh(); resolveDefer.restart() }
+    onSeasonChanged: { _seasonNotFound = false; epGrid.contentY = 0; refresh(); resolveDefer.restart() }
     Connections {
         target: typeof Tmdb !== "undefined" ? Tmdb : null
         function onPosterReady(key, url) { if (key === title.posterKey && url !== "") title._tmdbPoster = url }
+        function onSeriesInfoReady(key, info) {
+            if (!title.isSeries || key !== title.seriesInfoKey) return
+            var prevTrailer = title.hasTrailer
+            title._seriesOverview = (info && info.overview !== undefined) ? String(info.overview) : ""
+            title._trailerKey = (info && info.trailerKey !== undefined) ? String(info.trailerKey) : ""
+            title._trailerTitle = (info && info.trailerTitle !== undefined) ? String(info.trailerTitle) : ""
+            title._trailerLang = (info && info.trailerLang !== undefined) ? String(info.trailerLang) : ""
+            title._trailers = (info && info.trailers !== undefined && info.trailers.length !== undefined) ? info.trailers : []
+            if (!prevTrailer && title.hasTrailer && dpad.r === 0 && dpad.c >= title.trailerCell)
+                dpad.set(0, dpad.c + 1)
+        }
         function onSeasonStillsReady(titleId, imdbId, s, stills, names) {
             if (title.t.sourceEpisodeOrder) return
             // Provenance-locked: a delivery only applies to the title/imdbId/season it was fetched
@@ -531,7 +631,8 @@ Item {
             }
             title._episodeStills = Object.assign({}, title._episodeStills, stills)
             title._episodeNames = Object.assign({}, title._episodeNames, names)
-            title._setEps(title.eps)
+            if (title.visible) title._setEps(title.eps)
+            else title._epModelDirty = true
         }
     }
     // Only while the page is on screen (perf-audit-2026-11-03 P6), as KidsTitleScreen does: under the
@@ -556,8 +657,13 @@ Item {
         target: Catalog
         function onSeriesReady(id, season, seasons, notFound) {
             if (id !== title.tid) return
-            if (season === title.season) title._applySeries(seasons, notFound)
-            else title.contEp = title.continueEntry()
+            if (seasons > 0) title._umSeasons = seasons
+            if (season === title.season) {
+                if (title.visible) title._applySeries(seasons, notFound)
+                else { title._seasonNotFound = notFound === true; title._epModelDirty = true }
+            } else if (title.visible) {
+                title.contEp = title.continueEntry()
+            }
         }
         // Only the answer for what this page shows now (title AND the episode the button acts on).
         function onDownloadStatusReady(id, s, e, status) {
@@ -583,7 +689,7 @@ Item {
     function rowLens() {
         // Row 0 cells: available = play / from-start / download / watchlist (4); unavailable = «В желаемое»
         // + watchlist (2), so D-pad focus never lands on a dead "Недоступно" play button.
-        var top = (avail ? (canDl ? 4 : 3) : 2) + (kidsShown ? 1 : 0)
+        var top = (avail ? (canDl ? 4 : 3) : 2) + (hasTrailer ? 1 : 0) + (kidsShown ? 1 : 0)
         // An unplayable series shows no season tabs or episodes (see refresh()), so no rows for them.
         if (isSeries && !avail)
             return [top, 2]
@@ -624,7 +730,12 @@ Item {
 
     function activate(r, c) {
         if (r === 0) {
-            if (!avail) { if (c === 0) pressWant(); else Watchlist.toggle(tid, Catalog.title(tid)); return }   // no source: wish / list
+            if (!avail) {
+                if (c === 0) pressWant()
+                else if (c === trailerCell && hasTrailer) watchTrailer()
+                else Watchlist.toggle(tid, Catalog.title(tid))
+                return
+            }   // no source: wish / trailer / list
             if (c === 0) {
                 // Diagnostics for «a history series opened as a film» (s0e0 → 404 after a voice
                 // «включи …», 15.10.2026): what the page believed when the main button was pressed.
@@ -635,6 +746,7 @@ Item {
             }
             else if (c === 1) openPlayer(playArgs(fromStartArgs()))
             else if (c === 2 && canDl) doDownload()
+            else if (c === trailerCell && hasTrailer) watchTrailer()
             else if (c === listCell) Watchlist.toggle(tid, Catalog.title(tid))
             else if (c === kidsCell && kidsShown) toggleKids()
         } else if (r === 1) {
@@ -657,6 +769,7 @@ Item {
         id: dpad
         rowsFn: title.rowLens
         active: title.menu === ""
+        onRChanged: epGrid.ensureFocusedRow()
         onActivated: (r, c) => title.activate(r, c)
         onBack: title.menu !== "" ? title.menu = "" : title.back()
     }
@@ -815,10 +928,13 @@ Item {
                 }
 
                 Text {
-                    width: Math.min(760, parent.width)
-                    text: title.tDesc; color: Theme.text2
-                    font.family: Theme.font; font.weight: 500; font.pixelSize: 19; lineHeight: 1.4
+                    visible: title.displayDesc !== ""
+                    width: Math.min(820, parent.width)
+                    text: title.displayDesc; color: Theme.text2
+                    font.family: Theme.font; font.weight: 500; font.pixelSize: 19; lineHeight: 1.38
                     wrapMode: Text.WordWrap
+                    maximumLineCount: 4
+                    elide: Text.ElideRight
                 }
 
                 Row {
@@ -867,6 +983,15 @@ Item {
                         focused: title.isFoc(0, 0)
                         onHoverEntered: dpad.set(0, 0)
                         onClicked: { dpad.set(0, 0); title.pressWant() }
+                    }
+                    Btn {
+                        visible: title.hasTrailer
+                        variant: (title.avail && !title.contEp.resume) ? "secondary" : "ghost"
+                        icon: "video"
+                        text: "Трейлер"
+                        focused: title.isFoc(0, title.trailerCell)
+                        onHoverEntered: dpad.set(0, title.trailerCell)
+                        onClicked: { dpad.set(0, title.trailerCell); title.watchTrailer() }
                     }
                     Btn {
                         variant: "ghost"
@@ -1045,141 +1170,128 @@ Item {
                 }
             }
 
-            Flickable {
-                id: epScroll
+            GridView {
+                id: epGrid
                 anchors.top: seasonTabs.bottom; anchors.topMargin: 18
-                anchors.left: parent.left; anchors.right: parent.right
+                anchors.left: parent.left; anchors.right: parent.right; anchors.rightMargin: -36
                 anchors.bottom: parent.bottom
-                contentHeight: epGrid.height + 24
                 clip: true
                 flickableDirection: Flickable.VerticalFlick
                 boundsBehavior: Flickable.StopAtBounds
-                // Keep the focused episode in view when navigating by keyboard.
+                bottomMargin: 24
+                // Virtualized 2-column grid: width includes the trailing 36px column gutter so floor(width/cellWidth) == 2
+                // exactly, while each card draws at cellWidth - 36 (pixel-identical to the old Grid with columnSpacing: 36).
+                cellWidth: Math.max(100, Math.floor(width / 2))
+                cellHeight: 151
+                cacheBuffer: 320
+                Accessible.ignored: !title.visible
+                model: epModel
+                // Keep the focused episode in view when navigating by keyboard (works even before its delegate builds).
                 function ensureVisible(itemY, itemH) {
                     if (itemY < contentY) contentY = Math.max(0, itemY - 16)
                     else if (itemY + itemH > contentY + height) contentY = Math.min(Math.max(0, contentHeight - height), itemY + itemH - height + 16)
                 }
-                Grid {
-                    id: epGrid
-                    width: parent.width
-                    columns: 2
-                    columnSpacing: 36
-                    rowSpacing: 6
-                    // Belt to the delegate clamp's braces: if a zero-width layout pass did happen
-                    // (boot-time refresh), re-run positioning once the Grid has its real width.
-                    onWidthChanged: if (width > 0) forceLayout()
-                    Repeater {
-                        model: title.eps
-                    delegate: Item {
-                        id: ep
-                        Accessible.role: Accessible.Button
-                        readonly property bool concealed: title.hiddenEpisode(modelData)
-                        Accessible.name: "Сезон " + title.season + ", серия " + modelData.n + ". " + (concealed ? "Показать подробности" : modelData.title || "")
-                        Accessible.focusable: title.avail
-                        Accessible.focused: ep.foc
-                        Accessible.onPressAction: if (title.avail) title.pickEpisode(modelData)
-                        required property var modelData
-                        required property int index
-                        readonly property bool foc: title.isFoc(3 + Math.floor(index / 2), index % 2)
-                        onFocChanged: if (foc) epScroll.ensureVisible(y, height)
-                        // The card's content — the still (an Image, the gradient placeholder), the play and check
-                        // glyphs, the progress bar, six texts — is built once the card comes within a screen of
-                        // the visible part (or takes the focus), and then kept. A season of 20–30 episodes built
-                        // all of it at every open and season switch on the TV's GUI thread (perf audit 03.11.2026,
-                        // P6). The card itself — this Item, its size, focus frame and mouse area — stays in the
-                        // Grid as before, so the layout, the D-pad and ensureVisible() are untouched.
-                        // Where the Grid puts this row — from the index, not from `y`: a fresh delegate has y = 0
-                        // until the Grid lays it out, which would have looked "near" for every card at once.
-                        readonly property real rowY: Math.floor(index / 2) * (145 + epGrid.rowSpacing)
-                        // One row of lookahead each way, not two screens (03.11.2026): at an open that built 12 of
-                        // the 24 cards for 6 on screen. The next row is ready before the D-pad scrolls to it.
-                        readonly property bool nearView: rowY + 2 * 151 >= epScroll.contentY
-                                                         && rowY <= epScroll.contentY + epScroll.height + 151
-                        property bool shown: false
-                        onNearViewChanged: if (nearView) shown = true
-                        Component.onCompleted: if (nearView || foc) shown = true
-                        // Clamped: eps can be (re)built while this screen is still unlaid-out (refresh()
-                        // runs synchronously on app boot / tid change, before the Grid has width), and a
-                        // NEGATIVE child width ((0-36)/2 = -18) wedges the Grid's positioner — every
-                        // episode row then piles up at (0,0) and stays there even after real widths
-                        // arrive («все серии слиплись»).
-                        width: Math.max(0, (parent.width - 36) / 2)
+                function ensureFocusedRow() {
+                    if (dpad.r >= 3 && title.isSeries && title.avail) ensureVisible((dpad.r - 3) * cellHeight, 145)
+                }
+                delegate: Item {
+                    id: ep
+                    required property int index
+                    required property int epN
+                    required property string epTitle
+                    required property string epDur
+                    required property string epStill
+                    required property string epPoster
+                    required property string epOverview
+                    required property bool epWatched
+                    required property bool epCurrent
+                    required property real epProgress
+                    required property real epGa
+                    width: epGrid.cellWidth
+                    height: epGrid.cellHeight
+                    readonly property bool foc: title.isFoc(3 + Math.floor(index / 2), index % 2)
+                    readonly property bool concealed: title.hiddenEpisode({ n: epN, watched: epWatched, progress: epProgress })
+                    Accessible.ignored: !title.visible
+                    Accessible.role: title.visible ? Accessible.Button : Accessible.NoRole
+                    Accessible.name: "Сезон " + title.season + ", серия " + epN + ". " + (concealed ? "Показать подробности" : epTitle)
+                    Accessible.focusable: title.visible && title.avail
+                    Accessible.focused: ep.foc
+                    Accessible.onPressAction: if (title.avail && index >= 0 && index < title.eps.length) title.pickEpisode(title.eps[index])
+                    onFocChanged: if (foc) epGrid.ensureVisible(y, 145)
+
+                    Item {
+                        width: Math.max(0, epGrid.cellWidth - 36)
                         height: 145
-                        scale: Settings.reduceMotion ? 1 : foc ? 1.02 : 1.0
+                        scale: Settings.reduceMotion ? 1 : ep.foc ? 1.02 : 1.0
                         Behavior on scale { NumberAnimation { duration: Theme.motionMs(160); easing.type: Easing.OutCubic } }
 
                         Rectangle {
                             anchors.fill: parent
                             radius: 16
-                            color: foc ? Theme.alpha(Theme.accent, 0.08) : (modelData.current ? Qt.rgba(1, 1, 1, 0.04) : "transparent")
-                            border.color: foc ? Theme.accent : "transparent"
-                            border.width: foc ? 2 : 0
+                            color: ep.foc ? Theme.alpha(Theme.accent, 0.08) : (ep.epCurrent ? Qt.rgba(1, 1, 1, 0.04) : "transparent")
+                            border.color: ep.foc ? Theme.accent : "transparent"
+                            border.width: ep.foc ? 2 : 0
                         }
-                        Loader {
-                            anchors.fill: parent; anchors.margins: 14   // the Row's own margins before (the Loader sizes the Row)
-                            active: ep.shown || ep.foc
-                            sourceComponent: Component {
-                            Row {
-                                spacing: 22
-                                Rectangle {
-                                    width: 208; height: 117; radius: 11; clip: true
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    ArtRect {
-                                        anchors.fill: parent; c0: title.tG0; c1: title.tG1
-                                        angle: ep.modelData.ga !== undefined ? ep.modelData.ga : 120
-                                        posterUrl: ep.concealed ? "" : ep.modelData.still || ""
-                                        fallbackUrls: ep.concealed ? [] : [ep.modelData.poster || "", title.displayPoster]
-                                    }
-                                    Rectangle { anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.25) }
-                                    Rectangle {
-                                        anchors.centerIn: parent; width: 46; height: 46; radius: 23
-                                        color: Qt.rgba(0.03, 0.035, 0.055, 0.5)
-                                        Glyph { name: "play"; size: 20; color: "#fff"; anchors.centerIn: parent }
-                                    }
-                                    Rectangle {
-                                        visible: ep.modelData.watched === true
-                                        anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8
-                                        width: 24; height: 24; radius: 12; color: Qt.rgba(0.03, 0.035, 0.055, 0.7)
-                                        Glyph { name: "check"; size: 15; color: Theme.accent; anchors.centerIn: parent }
-                                    }
-                                    ProgressBar {
-                                        visible: ep.modelData.current === true
-                                        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 8
-                                        barHeight: 4; value: ep.modelData.progress !== undefined ? ep.modelData.progress : 0
-                                    }
+                        Row {
+                            anchors.fill: parent; anchors.margins: 14
+                            spacing: 22
+                            Rectangle {
+                                width: 208; height: 117; radius: 11; clip: true
+                                anchors.verticalCenter: parent.verticalCenter
+                                ArtRect {
+                                    anchors.fill: parent; c0: title.tG0; c1: title.tG1
+                                    angle: ep.epGa
+                                    posterUrl: ep.concealed ? "" : ep.epStill
+                                    fallbackUrls: ep.concealed ? [] : [ep.epPoster, title.displayPoster]
                                 }
-                                Column {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: parent.width - 208 - 22
-                                    spacing: 5
-                                    Row {
-                                        spacing: 12
-                                        Text { text: ("0" + ep.modelData.n).slice(-2); color: ep.foc ? Theme.accent : Theme.text3; font.family: Theme.font; font.weight: 800; font.pixelSize: 22 }
-                                        Text { text: ep.concealed ? "Серия "+ep.modelData.n+" · ОК для подробностей" : ep.modelData.title; color: Theme.text1; font.family: Theme.font; font.weight: 700; font.pixelSize: 20; elide: Text.ElideRight; width: parent.parent.width - 50 }
-                                    }
-                                    Row {
-                                        spacing: 12
-                                        Glyph { name: "clock"; size: 15; color: Theme.text3; anchors.verticalCenter: parent.verticalCenter }
-                                        Text { text: ep.modelData.dur; color: Theme.text3; font.family: Theme.font; font.weight: 500; font.pixelSize: 15; anchors.verticalCenter: parent.verticalCenter }
-                                        Text { visible: ep.modelData.watched === true; text: "· Просмотрено"; color: Theme.text4; font.family: Theme.font; font.pixelSize: 15; anchors.verticalCenter: parent.verticalCenter }
-                                        Text { visible: ep.modelData.current === true; text: "· Продолжить"; color: Theme.accent; font.family: Theme.font; font.weight: 700; font.pixelSize: 15; anchors.verticalCenter: parent.verticalCenter }
-                                    }
-                                    Text {
-                                        visible:!ep.concealed && text!==""
-                                        width:parent.width; maximumLineCount:1; elide:Text.ElideRight
-                                        text:ep.concealed ? "" : (ep.modelData.overview || ep.modelData.desc || "")
-                                        color:Theme.text3; font.pixelSize:13
-                                    }
+                                Rectangle { anchors.fill: parent; color: Qt.rgba(0, 0, 0, 0.25) }
+                                Rectangle {
+                                    anchors.centerIn: parent; width: 46; height: 46; radius: 23
+                                    color: Qt.rgba(0.03, 0.035, 0.055, 0.5)
+                                    Glyph { name: "play"; size: 20; color: "#fff"; anchors.centerIn: parent }
+                                }
+                                Rectangle {
+                                    visible: ep.epWatched
+                                    anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 8
+                                    width: 24; height: 24; radius: 12; color: Qt.rgba(0.03, 0.035, 0.055, 0.7)
+                                    Glyph { name: "check"; size: 15; color: Theme.accent; anchors.centerIn: parent }
+                                }
+                                ProgressBar {
+                                    visible: ep.epCurrent
+                                    anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 8
+                                    barHeight: 4; value: ep.epProgress
                                 }
                             }
+                            Column {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - 208 - 22
+                                spacing: 5
+                                Row {
+                                    spacing: 12
+                                    Text { text: ("0" + ep.epN).slice(-2); color: ep.foc ? Theme.accent : Theme.text3; font.family: Theme.font; font.weight: 800; font.pixelSize: 22 }
+                                    Text { text: ep.concealed ? "Серия " + ep.epN + " · ОК для подробностей" : ep.epTitle; color: Theme.text1; font.family: Theme.font; font.weight: 700; font.pixelSize: 20; elide: Text.ElideRight; width: parent.parent.width - 50 }
+                                }
+                                Row {
+                                    spacing: 12
+                                    Glyph { name: "clock"; size: 15; color: Theme.text3; anchors.verticalCenter: parent.verticalCenter }
+                                    Text { text: ep.epDur; color: Theme.text3; font.family: Theme.font; font.weight: 500; font.pixelSize: 15; anchors.verticalCenter: parent.verticalCenter }
+                                    Text { visible: ep.epWatched; text: "· Просмотрено"; color: Theme.text4; font.family: Theme.font; font.pixelSize: 15; anchors.verticalCenter: parent.verticalCenter }
+                                    Text { visible: ep.epCurrent; text: "· Продолжить"; color: Theme.accent; font.family: Theme.font; font.weight: 700; font.pixelSize: 15; anchors.verticalCenter: parent.verticalCenter }
+                                }
+                                Text {
+                                    visible: !ep.concealed && text !== ""
+                                    width: parent.width; maximumLineCount: 1; elide: Text.ElideRight
+                                    text: ep.concealed ? "" : ep.epOverview
+                                    color: Theme.text3; font.pixelSize: 13
+                                }
                             }
                         }
                         MouseArea {
                             anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onEntered: dpad.set(3 + Math.floor(index / 2), index % 2)
+                            onEntered: dpad.set(3 + Math.floor(ep.index / 2), ep.index % 2)
                             onClicked: {
-                                dpad.set(3 + Math.floor(index / 2), index % 2)
-                                if (title.avail) title.pickEpisode(modelData)
+                                dpad.set(3 + Math.floor(ep.index / 2), ep.index % 2)
+                                if (title.avail && ep.index >= 0 && ep.index < title.eps.length) title.pickEpisode(title.eps[ep.index])
                             }
                         }
                     }
@@ -1193,7 +1305,6 @@ Item {
                     text: "Для этого сезона нет серий"
                     color: Theme.text3; font.family: Theme.font; font.weight: 600; font.pixelSize: 17
                 }
-            }
             }
         }
     }

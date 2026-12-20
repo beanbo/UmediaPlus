@@ -26,7 +26,7 @@ foreach ($dll in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')
     Copy-Item -LiteralPath (Join-Path $bin $dll) -Destination $out
 }
 Copy-Item -LiteralPath "$root\data\catalog.json","$root\data\catalog_facts.json" -Destination "$out\data"
-Copy-Item -LiteralPath "$root\tools\prepare_episode.py" -Destination "$out\tools"
+Copy-Item -LiteralPath "$root\tools\prepare_episode.py","$root\tools\detect_intro.py","$root\tools\detect_credits.py","$root\tools\recognize_song.py" -Destination "$out\tools"
 Copy-Item -LiteralPath "$PSScriptRoot\Start-Gateway.cmd","$PSScriptRoot\Enable-Preparation.cmd","$root\LICENSE" -Destination $out
 Copy-Item "$root\licenses\*.txt" -Destination "$out\licenses"
 Copy-Item "$root\docs\*.md" -Destination "$out\docs"

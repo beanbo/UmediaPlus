@@ -666,11 +666,26 @@ Haiku::Haiku(QObject *parent) : QObject(parent)
     });
     m_window.setSingleShot(true);
     m_window.setInterval(kWindowMs);
-    // The window closing by itself is a dialog change Ear must hear about (CTX). A card from the house that
-    // waited for it goes up now, if the card is free.
+    // The window closing by itself is a dialog change Ear must hear about (CTX). Keep the window alive
+    // while the user is still speaking into a «Слушаю» card (same kListenMaxMs cap as m_phaseTimer), so a
+    // >15 s monologue after bare «Трой» or an answer is never dropped mid-sentence; when the window does close
+    // for good, drop any window-only «Слушаю» card too so the UI never promises listening with a dead window.
     connect(&m_window, &QTimer::timeout, this, [this] {
+        if (!m_windowQuick && m_phase == QLatin1String("listen") && m_wakeAt > 0
+                && nowMs() - m_wakeAt < kListenMaxMs && micHearing()) {
+            m_window.start(2000);
+            m_windowUntil = nowMs() + 2000;
+            markCtx();
+            return;
+        }
         m_windowUtt.clear();
         markCtx();
+        if (m_phase == QLatin1String("listen") && m_wakeUtt.isEmpty() && !m_liveVoice) {
+            if (!m_houseNext.isEmpty()) { const QVariantMap next = m_houseNext; m_houseNext.clear(); showHouse(next); return; }
+            if (!m_sticky.isEmpty() && !m_stickyUp) { showHouse(m_sticky); return; }
+            setPhase(QString());
+            return;
+        }
         const bool free = m_phase.isEmpty() || m_phase == QLatin1String("done");
         if (free && !m_houseNext.isEmpty()) { const QVariantMap next = m_houseNext; m_houseNext.clear(); showHouse(next); }
         else if (free && !m_sticky.isEmpty() && !m_stickyUp) showHouse(m_sticky);
@@ -1469,6 +1484,7 @@ void Haiku::openWindow(int ms, bool fromWake, bool quick, After after)
     m_windowQuick = quick;
     m_windowAfter = after;
     m_windowUntil = nowMs() + ms;
+    if (!quick) m_wakeAt = nowMs();
     markCtx();
 }
 
@@ -1837,6 +1853,18 @@ bool Haiku::mediaCommand(const QString &command, int gen, bool window, bool foll
                  {QStringLiteral("ok"), ok}};
         line = !ok ? (label.isEmpty() ? QStringLiteral("Текст недоступен") : label)
              : on ? QStringLiteral("Текст песни включён") : QStringLiteral("Текст песни скрыт");
+    } else if (done == QLatin1String("autoSkip")) {  // per-series auto-skip toggle
+        const bool on = res.value(QStringLiteral("on")).toBool();
+        glyph = {{QStringLiteral("k"), QStringLiteral("skip")}, {QStringLiteral("ok"), ok}};
+        if (!ok) {
+            line = label.isEmpty() ? QStringLiteral("Это настройка для сериала") : label;
+        } else if (!label.isEmpty()) {
+            line = on ? QStringLiteral("Автоперемотка включена: «%1»").arg(label)
+                      : QStringLiteral("Автоперемотка выключена: «%1»").arg(label);
+        } else {
+            line = on ? QStringLiteral("Автоперемотка включена для этого сериала")
+                      : QStringLiteral("Автоперемотка выключена для этого сериала");
+        }
     } else if (done == QLatin1String("save")) {      // a heart dropping into a bookmark
         glyph = {{QStringLiteral("k"), QStringLiteral("save")}, {QStringLiteral("ok"), ok}};
         const QString what = res.value(QStringLiteral("what")).toString();
@@ -2198,6 +2226,9 @@ bool Haiku::eventFilter(QObject *obj, QEvent *ev)
             stopSpeaking();
             if (m_window.isActive()) closeWindow();
             m_windowUntil = 0;
+            if (!m_wakeUtt.isEmpty() && m_wakeUtt != QLatin1String("ptt")) m_hushedUtt = m_wakeUtt;
+            m_wakeUtt.clear();
+            m_wakeTentative = false;
             // Claude's conversation is kept (APK 93): Back was pressed after nearly every answer only to take the
             // card away (15 times in 31.10–04.11), and each time Claude forgot the talk — 04.11 09:35 «ну так что
             // ты ищешь инструкцию» 10 s after Back → «Не понял, к какому устройству». «новый разговор» ends it.
@@ -3086,7 +3117,8 @@ void Haiku::setPhase(const QString &phase, int holdMs, bool tentative)
     const bool waitingForPtt = m_wakeUtt == QLatin1String("ptt") && !m_window.isActive();
     QJniObject::callStaticMethod<void>("org/umediaplus/UmpKeys", "setTroySubmitEnabled", "(Z)V",
                                        jboolean(phase == QLatin1String("listen") && !m_liveVoice
-                                                && !m_enrolling && !waitingForPtt));
+                                                && !m_enrolling && !waitingForPtt
+                                                && (m_window.isActive() || !m_wakeUtt.isEmpty())));
     // The on-screen card is native (UmpTroy.java): it has to be seen over the music page too, which
     // covers Qt's whole scene. The loudness it follows it reads from UmpListener by itself.
     // Folded over a video (onSpeech): no words on it, only the spark and «слушаю».
@@ -3580,6 +3612,11 @@ void Haiku::earWake(const QJsonObject &o)
                             earDecides() ? QString() : QStringLiteral(" (shadow)")));
     if (!earDecides() || m_enrolling) return;
     if (m_pttHeld) return;                 // the voice key is down: its own card is up, the PTT command follows
+    if (!utt.isEmpty() && utt == m_hushedUtt) {
+        UmpDebug::note(QStringLiteral("HAIKU ear: wake for hushed utterance %1 ignored").arg(utt));
+        return;
+    }
+    if (!utt.isEmpty() && utt != m_hushedUtt) m_hushedUtt.clear();
     const QString who = s.p >= kSpeakerSure ? s.name : QString();
     if (tentative) {
         // Only a hint: the card comes up dim; nothing is interrupted, nothing in flight is dropped. Not
@@ -3639,6 +3676,13 @@ void Haiku::earCommand(const QJsonObject &o)
                            .arg(how).arg(words).arg(handled ? QStringLiteral(", handled by the PC") : QString()));
         return;
     }
+    if (!utt.isEmpty() && utt == m_hushedUtt) {
+        UmpDebug::note(QStringLiteral("HAIKU ear: command for hushed utterance %1 ignored (%2)").arg(utt, how));
+        return;
+    }
+    if (!utt.isEmpty()) m_hushedUtt.clear();
+    const bool wasWake = !utt.isEmpty() && utt == m_wakeUtt;
+    if (wasWake) { m_wakeUtt.clear(); m_wakeTentative = false; }
     if (by == QLatin1String("ptt")) {
         // What was said with the voice key held (onPtt): a command by itself. Nothing heard: say so and go.
         m_pttWait.stop();
@@ -3669,7 +3713,7 @@ void Haiku::earCommand(const QJsonObject &o)
         dropHeld();
         const int gen = ++m_gen;
         if (say.isEmpty()) {
-            if (m_phase == QLatin1String("listen") && m_wakeUtt == utt) setPhase(QStringLiteral("cancel"), 900);
+            if (m_phase == QLatin1String("listen") && wasWake) setPhase(QStringLiteral("cancel"), 900);
             return;
         }
         if (m_speaking) stopSpeaking();

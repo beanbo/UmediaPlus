@@ -11,6 +11,7 @@
 #include <QtQml/qqmlregistration.h>
 #include <functional>
 
+class QJsonArray;
 class QNetworkAccessManager;
 
 // Client-side TMDB enrichment (themoviedb.org): cover backfill, per-episode stills + RU episode
@@ -65,6 +66,16 @@ public:
     // else (a Jellyfin/Plex title, a name the gateway already overlaid) must be left alone.
     // Mirrors the gateway's rule for its own overlay, so both sides agree on what "no name" means.
     Q_INVOKABLE static bool isPlaceholderEpisodeName(const QString &name);
+    // True for empty or placeholder catalog descriptions («Из чарта IMDb. Ориг.: ...»,
+    // «США · драма, криминал») that should be replaced by a real spoiler-free TMDB synopsis.
+    Q_INVOKABLE static bool isStubDescription(const QString &desc);
+    // Shorten an over-long TMDB series premise to complete sentences (≤ ~340 chars) and clean spaces.
+    static QString trimSpoilerFreeOverview(const QString &raw);
+    // Rank spoiler-free YouTube trailers/teasers from a TMDB videos.results array
+    // (prefers Russian official Season 1 / main trailer; rejects Season 2+, finale, and recap videos).
+    // Returns up to maxCount maps { key, title, lang }, best first.
+    static QVariantList pickSpoilerFreeTrailers(const QJsonArray &videos, int maxCount = 5);
+    static QVariantMap pickSpoilerFreeTrailer(const QJsonArray &videos);
 
     // Poster backfill for a title whose source gave no poster. Emits
     // posterReady(key, url) once (url "" when TMDB has nothing). `key` is the
@@ -91,6 +102,10 @@ public:
     Q_INVOKABLE void fetchMovieCollection(const QString &key, const QString &title, int year, const QString &imdbId);
     Q_INVOKABLE void fetchMovieIdentity(const QString &key, int movieId);
 
+    // Spoiler-free series synopsis + ranked YouTube trailers for TitleScreen.
+    // Emits seriesInfoReady(key, { overview, trailerKey, trailerTitle, trailerLang, trailers }).
+    Q_INVOKABLE void fetchSeriesInfo(const QString &key, const QString &title, int year, const QString &imdbId);
+
     // Person (actor/director) search + their filmography (#9), client-side. searchPerson emits
     // personsReady(key, [{id,name,role,profile,popularity}]); fetchPersonCredits emits
     // personCreditsReady(key, [Poster-shaped credit maps], ok). The persons cache is keyed by
@@ -111,6 +126,7 @@ signals:
     void seasonStillsReady(const QString &titleId, const QString &imdbId, int season,
                            const QVariantMap &stills, const QVariantMap &names);
     void latestSeasonReady(const QString &key, const QVariantMap &info);
+    void seriesInfoReady(const QString &key, const QVariantMap &info);
     void personsReady(const QString &key, const QVariantList &persons);
     // ok = false: the request never got through (network, timeout, rate limit) — `credits` is empty
     // because we could not ask, not because the person has none. Handlers written for the
@@ -159,6 +175,8 @@ private:
     struct StillsReq { QString titleId; QString imdbId; int season; };
     QHash<QString, QList<StillsReq>> m_stillsWaiters;
     QHash<QString, QVariantMap>  m_latestSeasonCache;   // #3: key -> latest-season info
+    QHash<QString, QVariantMap>  m_seriesInfoCache;     // identity -> { overview, trailerKey, trailerTitle, trailerLang }
+    QHash<QString, QStringList>  m_seriesInfoWaiters;   // identity -> queued caller keys
     QHash<QString, QVariantList> m_personsCache;        // #9: query -> persons
     QHash<int, QVariantList>     m_creditsCache;        // #9: personId -> credits
 };

@@ -143,6 +143,22 @@ struct Vocab {
     Words lyricsOff = words("выключи выключить отключи отключить убери убрать скрой скрыть спрячь закрой закрыть выруби без");
     Words saveVerbs = words("запомни сохрани добавь лайкни лайк отметь нравится понравилась");
     Words saveRest = words("эту эта это мне в мое мою избранное понравившиеся любимые поставь");
+    // Per-series auto-skip toggle: «выключи автоперемотку», «отключи автопропуск заставок для этого сериала»,
+    // «не перематывай заставки», «включи автоперемотку».
+    Words autoSkipWord = words("автоперемотка автоперемотку автоперемотки автоперемоткой автопропуск автопропуска "
+                               "автопропуски автопропуском автоскип");
+    Words autoSkipAuto = words("автоматический автоматическую автоматическое автоматические автоматически авто");
+    Words autoSkipAction = words("пропуск пропуска пропускать пропускай пропусти перемотка перемотку перемотки "
+                                 "перематывать перематывай перемотай скип скипать");
+    Words autoSkipIntro = words("заставка заставку заставки заставок заставкой заставками интро intro опенинг "
+                                "опенинги вступление вступления");
+    Words autoSkipOn = words("включи включить включай верни вернуть поставь поставить оставь оставить разреши "
+                             "разрешить активируй");
+    Words autoSkipOff = words("выключи выключить выключай отключи отключить отключай убери убрать отмени отменить "
+                              "сбрось сбросить запрети запретить перестань хватит");
+    Words autoSkipNeg = words("не без");
+    Words autoSkipScope = words("для этого этой этом здесь тут данном данной данного текущего текущем "
+                                "сериала сериале сериал шоу больше");
 };
 
 const Vocab &vocab()
@@ -354,6 +370,7 @@ QString name(Cmd cmd)
     case Cmd::Song: return QStringLiteral("song");
     case Cmd::Save: return QStringLiteral("save");
     case Cmd::Lyrics: return QStringLiteral("lyrics");
+    case Cmd::AutoSkip: return QStringLiteral("autoSkip");
     case Cmd::None: break;
     }
     return QString();
@@ -383,6 +400,24 @@ Intent parse(const QString &text)
     auto is = [&in](Cmd c) { in.cmd = c; return in; };
     if (plain && (w.join(QLatin1Char(' ')) == QStringLiteral("верни как было") ||
                   w.join(QLatin1Char(' ')) == QStringLiteral("отмени перемотку"))) return is(Cmd::UndoSeek);
+
+    // Per-series auto-skip toggle: before Skip / Seek / Close so «выключи автоперемотку для этого сериала»
+    // is never confused with Close («выключи сериал») or Skip («пропусти заставку»).
+    {
+        const bool hasAutoWord = has(v.autoSkipWord);
+        const bool hasAutoPair = has(v.autoSkipAuto) && has(v.autoSkipAction);
+        const bool hasSkipIntroToggle = has(v.autoSkipIntro) && has(v.autoSkipAction)
+                                        && (has(v.autoSkipOff) || has(v.autoSkipOn) || has(v.autoSkipNeg));
+        const bool autoSkipNegVerb = has(v.autoSkipNeg) && (has(v.autoSkipAction) || hasAutoWord);
+        if (plain && (hasAutoWord || hasAutoPair || hasSkipIntroToggle)
+            && (has(v.autoSkipOff) || has(v.autoSkipOn) || autoSkipNegVerb)
+            && only({&v.autoSkipWord, &v.autoSkipAuto, &v.autoSkipAction, &v.autoSkipIntro,
+                     &v.autoSkipOn, &v.autoSkipOff, &v.autoSkipNeg, &v.autoSkipScope,
+                     &v.filler, &v.prep})) {
+            in.dir = (has(v.autoSkipOff) || has(v.autoSkipNeg)) ? -1 : 1;
+            return is(Cmd::AutoSkip);
+        }
+    }
 
     // About his own talk, never the film's: «не отвечай», «хватит болтать», «а всё, остановись, больше не отвечай»
     // (24.10.2026 20:45 that one went to Claude, who said «Хорошо, молчу.»). A talk verb alone («говори») is not.

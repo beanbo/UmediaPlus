@@ -98,6 +98,136 @@ bool Tmdb::isPlaceholderEpisodeName(const QString &name)
     return bare.match(n).hasMatch() || sxe.match(n).hasMatch();
 }
 
+bool Tmdb::isStubDescription(const QString &desc)
+{
+    const QString s = desc.trimmed();
+    if (s.isEmpty())
+        return true;
+    if (s.startsWith(QStringLiteral("Из чарта IMDb"), Qt::CaseInsensitive))
+        return true;
+    // Metadata-only stubs like «США, Япония · драма, приключения, военный, история» carry no plot
+    // and duplicate the genre/year row directly above.
+    const bool hasMiddleDot = s.contains(QStringLiteral(" · "));
+    const bool hasSentenceStop = s.contains(QLatin1Char('.'))
+        || s.contains(QLatin1Char('!')) || s.contains(QLatin1Char('?'));
+    if (hasMiddleDot && !hasSentenceStop)
+        return true;
+    return false;
+}
+
+QString Tmdb::trimSpoilerFreeOverview(const QString &raw)
+{
+    QString s = raw.simplified();
+    if (s.size() <= 340)
+        return s;
+    static const QRegularExpression stopRe(QStringLiteral(R"([.!?…](?=\s|$))"));
+    int bestCut = -1;
+    auto it = stopRe.globalMatch(s);
+    while (it.hasNext()) {
+        const auto m = it.next();
+        const int end = m.capturedEnd();
+        if (end >= 100 && end <= 340)
+            bestCut = end;
+        else if (end > 340)
+            break;
+    }
+    if (bestCut > 0)
+        return s.left(bestCut).trimmed();
+    return s;
+}
+
+QVariantList Tmdb::pickSpoilerFreeTrailers(const QJsonArray &videos, int maxCount)
+{
+    static const QRegularExpression ytIdRe(QStringLiteral("^[A-Za-z0-9_-]{11}$"));
+    // Reject Season 2+, final season, series finale, and recap/spoiler videos so a viewer checking
+    // out an unwatched show never gets later-season spoilers.
+    static const QRegularExpression spoilerRe(
+        QStringLiteral(R"((?:^|[^\p{L}\p{N}])(?:(?:season|сезон|s)\s*0?(?:[2-9]|[1-9]\d)|(?:[2-9]|[1-9]\d)\s*(?:-?й\s*)?(?:сезон|season)|final\s+season|series\s+finale|финальн\w*\s+сезон|финал\w*\s+сериал|recap|previously\s+on|пересказ|разбор|спойлер|spoiler|ending\s+explained)(?:$|[^\p{L}\p{N}]))"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression season1Re(
+        QStringLiteral(R"((?:^|[^\p{L}\p{N}])(?:(?:season|сезон|s)\s*0?1|1\s*(?:-?й\s*)?(?:сезон|season)|first\s+season)(?:$|[^\p{L}\p{N}]))"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression fullSeriesRe(
+        QStringLiteral(R"((?:full\s+series|весь\s+сериал|fan\s*made|фан[\s-]*трейлер))"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+    static const QRegularExpression promoRe(
+        QStringLiteral(R"((?:^|[^\p{L}\p{N}])(?:clip|sneak\s+peek|promo|фрагмент|отрывок)(?:$|[^\p{L}\p{N}]))"),
+        QRegularExpression::CaseInsensitiveOption | QRegularExpression::UseUnicodePropertiesOption);
+
+    struct Candidate {
+        int score = 0;
+        QString published;
+        QString key;
+        QString title;
+        QString lang;
+    };
+    QHash<QString, Candidate> byKey;
+
+    for (const QJsonValue &val : videos) {
+        const QJsonObject v = val.toObject();
+        if (v.value(QStringLiteral("site")).toString().compare(QStringLiteral("YouTube"), Qt::CaseInsensitive) != 0)
+            continue;
+        const QString type = v.value(QStringLiteral("type")).toString();
+        const bool isTrailer = type.compare(QStringLiteral("Trailer"), Qt::CaseInsensitive) == 0;
+        const bool isTeaser = type.compare(QStringLiteral("Teaser"), Qt::CaseInsensitive) == 0;
+        if (!isTrailer && !isTeaser)
+            continue;
+        const QString key = v.value(QStringLiteral("key")).toString().trimmed();
+        if (!ytIdRe.match(key).hasMatch())
+            continue;
+        const QString name = v.value(QStringLiteral("name")).toString().trimmed();
+        if (spoilerRe.match(name).hasMatch())
+            continue;
+
+        const QString lang = v.value(QStringLiteral("iso_639_1")).toString().toLower();
+        int score = isTrailer ? 100 : 50;
+        if (lang == QLatin1String("ru")) score += 40;
+        else if (lang == QLatin1String("en")) score += 20;
+        if (v.value(QStringLiteral("official")).toBool()) score += 15;
+        if (season1Re.match(name).hasMatch()) score += 10;
+        if (fullSeriesRe.match(name).hasMatch()) score -= 25;
+        if (promoRe.match(name).hasMatch()) score -= 30;
+
+        const QString pub = v.value(QStringLiteral("published_at")).toString();
+        auto it = byKey.find(key);
+        if (it == byKey.end()
+            || score > it->score
+            || (score == it->score && !pub.isEmpty() && (it->published.isEmpty() || pub < it->published))) {
+            byKey.insert(key, Candidate{score, pub, key, name, lang});
+        }
+    }
+
+    QList<Candidate> ranked = byKey.values();
+    std::sort(ranked.begin(), ranked.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.score != b.score)
+            return a.score > b.score;
+        if (!a.published.isEmpty() && !b.published.isEmpty() && a.published != b.published)
+            return a.published < b.published;
+        if (a.published.isEmpty() != b.published.isEmpty())
+            return !a.published.isEmpty();
+        return a.key < b.key;
+    });
+
+    QVariantList out;
+    const int limit = maxCount > 0 ? std::min<int>(maxCount, ranked.size()) : ranked.size();
+    out.reserve(limit);
+    for (int i = 0; i < limit; ++i) {
+        const Candidate &c = ranked.at(i);
+        out.append(QVariantMap{
+            {QStringLiteral("key"), c.key},
+            {QStringLiteral("title"), c.title},
+            {QStringLiteral("lang"), c.lang},
+        });
+    }
+    return out;
+}
+
+QVariantMap Tmdb::pickSpoilerFreeTrailer(const QJsonArray &videos)
+{
+    const QVariantList ranked = pickSpoilerFreeTrailers(videos, 1);
+    return ranked.isEmpty() ? QVariantMap() : ranked.first().toMap();
+}
+
 Tmdb::Tmdb(QObject *parent)
     : QObject(parent), m_nam(new QNetworkAccessManager(this))
 {
@@ -438,6 +568,101 @@ void Tmdb::fetchLatestSeason(const QString &key, const QString &title, int year,
                 emit latestSeasonReady(key, info);
             });
         });
+    });
+}
+
+void Tmdb::fetchSeriesInfo(const QString &key, const QString &title, int year, const QString &imdbId)
+{
+    if (!enabled() || key.isEmpty())
+        return;
+    const QString cacheKey = !imdbId.isEmpty()
+        ? (QStringLiteral("imdb:") + imdbId)
+        : (QStringLiteral("q:") + title.trimmed().toLower() + QLatin1Char('|') + QString::number(year));
+    if (m_seriesInfoCache.contains(cacheKey)) {
+        const QVariantMap cached = m_seriesInfoCache.value(cacheKey);
+        QMetaObject::invokeMethod(this, [this, key, cached] {
+            emit seriesInfoReady(key, cached);
+        }, Qt::QueuedConnection);
+        return;
+    }
+    if (m_seriesInfoWaiters.contains(cacheKey)) {
+        if (!m_seriesInfoWaiters[cacheKey].contains(key))
+            m_seriesInfoWaiters[cacheKey].append(key);
+        return;
+    }
+    m_seriesInfoWaiters.insert(cacheKey, {key});
+
+    auto settle = [this, cacheKey](const QVariantMap &info, bool ok) {
+        if (ok) m_seriesInfoCache.insert(cacheKey, info);
+        const QStringList waiters = m_seriesInfoWaiters.take(cacheKey);
+        for (const QString &wk : waiters)
+            emit seriesInfoReady(wk, info);
+    };
+
+    resolveTvId(title, year, imdbId, [this, settle](int tvId, bool ok) {
+        if (tvId <= 0) {
+            settle(QVariantMap(), ok);
+            return;
+        }
+        const QString basePath = QStringLiteral("/tv/") + QString::number(tvId);
+        getJson(apiUrl(basePath, {{QStringLiteral("language"), QStringLiteral("ru-RU")},
+                                  {QStringLiteral("append_to_response"), QStringLiteral("videos")},
+                                  {QStringLiteral("include_video_language"), QStringLiteral("ru,en,null")}}),
+                [this, basePath, settle](const QJsonObject &o, bool ok) {
+            if (!ok) {
+                settle(QVariantMap(), false);
+                return;
+            }
+            const QString overviewRu = trimSpoilerFreeOverview(o.value(QStringLiteral("overview")).toString());
+            const QJsonArray tvVideos = o.value(QStringLiteral("videos")).toObject().value(QStringLiteral("results")).toArray();
+            const QVariantList tvTrailers = pickSpoilerFreeTrailers(tvVideos);
+
+            auto finishWithTrailers = [this, basePath, settle, tvVideos, tvTrailers](const QString &overview, bool ovOk) {
+                auto emitFinal = [settle](const QString &ov, const QVariantList &trList, bool allOk) {
+                    QVariantMap info;
+                    if (!ov.isEmpty()) info.insert(QStringLiteral("overview"), ov);
+                    if (!trList.isEmpty()) {
+                        const QVariantMap first = trList.first().toMap();
+                        info.insert(QStringLiteral("trailerKey"), first.value(QStringLiteral("key")).toString());
+                        info.insert(QStringLiteral("trailerTitle"), first.value(QStringLiteral("title")).toString());
+                        info.insert(QStringLiteral("trailerLang"), first.value(QStringLiteral("lang")).toString());
+                        info.insert(QStringLiteral("trailers"), trList);
+                    }
+                    settle(info, allOk);
+                };
+                if (tvTrailers.size() >= 2) {
+                    emitFinal(overview, tvTrailers, ovOk);
+                    return;
+                }
+                // Some series put their introductory trailer only under Season 1, or have only one
+                // show-level entry that may be removed on YouTube — pull Season 1 videos as backup too.
+                getJson(apiUrl(basePath + QStringLiteral("/season/1/videos"),
+                               {{QStringLiteral("include_video_language"), QStringLiteral("ru,en,null")}}),
+                        [emitFinal, overview, ovOk, tvVideos, tvTrailers](const QJsonObject &s1v, bool s1Ok) {
+                    if (!s1Ok) {
+                        emitFinal(overview, tvTrailers, false);
+                        return;
+                    }
+                    QJsonArray merged = tvVideos;
+                    const QJsonArray s1Arr = s1v.value(QStringLiteral("results")).toArray();
+                    for (const QJsonValue &v : s1Arr)
+                        merged.append(v);
+                    emitFinal(overview, pickSpoilerFreeTrailers(merged), ovOk);
+                }, QNetworkRequest::HighPriority);
+            };
+
+            if (!overviewRu.isEmpty()) {
+                finishWithTrailers(overviewRu, true);
+                return;
+            }
+            getJson(apiUrl(basePath, {{QStringLiteral("language"), QStringLiteral("en-US")}}),
+                    [finishWithTrailers](const QJsonObject &en, bool enOk) {
+                const QString overviewEn = enOk
+                    ? trimSpoilerFreeOverview(en.value(QStringLiteral("overview")).toString())
+                    : QString();
+                finishWithTrailers(overviewEn, enOk);
+            }, QNetworkRequest::HighPriority);
+        }, QNetworkRequest::HighPriority);
     });
 }
 

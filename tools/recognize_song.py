@@ -65,6 +65,21 @@ from prepare_episode import open_input  # noqa: E402
 TARGET_RATE = 16000
 
 
+def friendly_error(ex: Exception) -> str:
+    """Turn raw PyAV/OS socket exceptions into a concise Russian message for the TV card."""
+    raw = str(ex)
+    low = raw.lower()
+    if isinstance(ex, RuntimeError) and any("\u0400" <= ch <= "\u04ff" for ch in raw):
+        return raw
+    if "errno 138" in low or "-138" in low or "timed out" in low or "timeout" in low:
+        return "Источник не отвечает — не удалось получить аудио"
+    if "403" in low or "404" in low or "http" in low or isinstance(ex, av.FFmpegError):
+        return "Не удалось прочитать аудиопоток"
+    if isinstance(ex, OSError):
+        return "Нет связи с источником аудио"
+    return raw[:140] if raw else "Не удалось распознать трек"
+
+
 def pcm_to_wav_bytes(samples_i16: np.ndarray, rate: int = TARGET_RATE) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -309,7 +324,8 @@ def main():
         emit(result)
         sys.exit(0 if result.get("ok") else 4)
     except Exception as ex:
-        emit({"ok": False, "error": str(ex)})
+        print(f"recognize_song error: {type(ex).__name__}: {ex}", file=sys.stderr)
+        emit({"ok": False, "error": friendly_error(ex)})
         sys.exit(3)
 
 

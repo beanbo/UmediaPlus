@@ -26,6 +26,7 @@ class Settings : public QObject
     Q_PROPERTY(QString quality       READ quality       WRITE setQuality       NOTIFY changed)
     Q_PROPERTY(bool    autoNext      READ autoNext      WRITE setAutoNext      NOTIFY changed)
     Q_PROPERTY(bool    skipIntro     READ skipIntro     WRITE setSkipIntro     NOTIFY changed)
+    Q_PROPERTY(int     showSkipIntroRev READ showSkipIntroRev NOTIFY changed)
     Q_PROPERTY(bool    uiSound       READ uiSound       WRITE setUiSound       NOTIFY changed)
     Q_PROPERTY(int     syncMs        READ syncMs        WRITE setSyncMs        NOTIFY changed)
     Q_PROPERTY(QString serverIp      READ serverIp      WRITE setServerIp      NOTIFY changed)
@@ -206,6 +207,31 @@ public:
         if (showId.isEmpty()) return {};
         return m_s.value("showAudio/" + profileName() + "/" + showId, "").toString();
     }
+    // Per-series auto-skip override: turns automatic intro/leader skipping on or off for one show
+    // without touching the global `skipIntro` setting or any other series.
+    int showSkipIntroRev() const { return m_showSkipIntroRev; }
+    Q_INVOKABLE bool hasShowSkipIntro(const QString &showId) const {
+        return !showId.isEmpty() && m_s.contains("showSkipIntro/" + showId);
+    }
+    Q_INVOKABLE bool skipIntroFor(const QString &showId) const {
+        if (!showId.isEmpty() && m_s.contains("showSkipIntro/" + showId))
+            return m_s.value("showSkipIntro/" + showId).toBool();
+        return skipIntro();
+    }
+    Q_INVOKABLE void setShowSkipIntro(const QString &showId, bool on) {
+        if (showId.isEmpty()) return;
+        m_s.setValue("showSkipIntro/" + showId, on);
+        m_s.sync();
+        ++m_showSkipIntroRev;
+        emit changed();
+    }
+    Q_INVOKABLE void clearShowSkipIntro(const QString &showId) {
+        if (showId.isEmpty() || !m_s.contains("showSkipIntro/" + showId)) return;
+        m_s.remove("showSkipIntro/" + showId);
+        m_s.sync();
+        ++m_showSkipIntroRev;
+        emit changed();
+    }
     // Something else wrote a key this object exposes (KidsMode swaps profileName): re-notify QML.
     Q_INVOKABLE void reread() { emit changed(); }
 
@@ -222,4 +248,5 @@ private:
         emit changed();
     }
     mutable QSettings m_s;
+    int m_showSkipIntroRev = 0;
 };

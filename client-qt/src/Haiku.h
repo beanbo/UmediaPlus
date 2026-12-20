@@ -445,6 +445,7 @@ private:
     QHash<int, Cmd> m_cmds;          // m_gen → who gave that command (FEEDBACK, Claude prefix, conversation)
     QString m_speaker;               // the name shown on the card («Трой · Зритель»), while it is up
     QString m_wakeUtt;               // Ear's utterance whose WAKE the card is showing
+    QString m_hushedUtt;             // Ear's wake utterance hushed by Back: ignore its late WAKE/COMMAND
     int m_wakeGen = -1;              // m_gen when that card went up (a WAKE_CANCEL after a command is late)
     bool m_wakeTentative = false;
     qint64 m_wakeAt = 0;             // when the last confirmed WAKE came

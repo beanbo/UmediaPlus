@@ -23,7 +23,20 @@ Item {
     // Any YouTube video from the «YouTube» tab is a ytv_ too (entry.youtube, docs/25): not a music video —
     // no «Музыка» pill, no clip radio after it.
     readonly property bool isMusicClip: isClip && entry.youtube !== true
-    readonly property bool hasYouTubeDetails: isClip && !ambient && !pip && !KidsMode.active
+    readonly property bool isTrailer: entry.trailer === true
+    property var _trailerFallbacks: []
+    function tryNextTrailer(why) {
+        if (!player.isTrailer || !player._trailerFallbacks || player._trailerFallbacks.length === 0)
+            return false
+        var next = player._trailerFallbacks.shift()
+        if (!next || !next.key) return false
+        var nextId = "ytv_" + String(next.key)
+        DebugRelay.mark("trailer-fallback (" + why + ") -> " + nextId)
+        player.streamId = nextId
+        player.openStream()
+        return true
+    }
+    readonly property bool hasYouTubeDetails: isClip && !ambient && !pip && !KidsMode.active && !isTrailer
     property bool youtubeDetailsOpen: false
     signal openYouTubeChannel(var item)
     signal playYouTubeRecommendation(var item)
@@ -356,6 +369,7 @@ Item {
         if (KidsMode.active && (player.kidsLastEp || player.isClip)) { player.back(); return }
         // nextVerified, not hasNext: never advance on our own into an episode we only assumed
         // exists (see the property's comment).
+        if (player.isTrailer) { player.back(); return }
         if (player.stopAfterEpisode) { player.back(); return }
         if (Settings.autoNext && player.nextVerified && !player.nextDismissed && player.ready)
             player.goNext()
@@ -468,6 +482,10 @@ Item {
     }
     onVerificationProfileChanged: { if (verificationOpen) dismissVerification(); verificationResult = "" }
     function retryStream(gatewayRequired) {
+        if (player.isTrailer) {
+            player.streamId = ""
+            player._trailerFallbacks = (entry.trailerFallbacks || []).slice()
+        }
         if ((needsUmediaBrowser || !videoUrl) && lastMoviePosition > 0) { pendingCopyMs=lastMoviePosition; resumed=false }
         const sameTv = gatewayRequired && canVerifyHere && streamInfo.tvSeries
         openStream(true, gatewayRequired && !sameTv, sameTv ? streamInfo.tvSeries : null)
@@ -1108,6 +1126,9 @@ Item {
     function finishOpen(info) {
         openGuard.stop()
         player.openToken = ""
+        if (player.isTrailer && (!info || !info.videoUrl || info.videoUrl === "")
+                && player.tryNextTrailer("resolve-" + ((info && info.httpStatus) || 0)))
+            return
         player.applyStream(info)
         if (info.videoUrl && Streams.deviceSeriesEnabled && player.isSeries) Qt.callLater(player.refreshNext)
         DebugRelay.mark("resolve-done " + (Date.now() - player._openT0) + "ms ok=" + (player.videoUrl !== "")
@@ -1391,7 +1412,7 @@ Item {
     // sleep timer, what is left — done here and returned as what his card needs, {handled, ok, done, …}.
     // dir: subtitles +1 on / −1 off / 0 toggle, the speed ±1 a step, the sleep timer −1 off; rate: an exact
     // speed (0 = a step); ms: the sleep timer's length; target: "ru" / "en" subtitles.
-    function voiceExtra(cmd, ms, target, dir, rate) {
+    function voiceExtra(cmd, ms, target, dir, rate, gen) {
         var r = { handled: true, ok: true, done: cmd }
         if (cmd === "subs") {
             var tracks = vlc.subtitleTracks
@@ -1445,6 +1466,19 @@ Item {
             r.frac = vlc.positionMs / vlc.durationMs
             return r
         }
+        if (cmd === "autoSkip") {
+            if (!player.isSeries || String(entry.id || "") === "") {
+                r.ok = false
+                r.label = "Автоперемотка работает только для сериалов"
+                return r
+            }
+            var sid = String(entry.id)
+            var nextOn = dir > 0 ? true : dir < 0 ? false : !player.autoSkipIntroEnabled
+            Settings.setShowSkipIntro(sid, nextOn)
+            r.on = nextOn
+            r.label = player.tTitle
+            return r
+        }
         if (cmd === "song") {
             if (KidsMode.active || player.ambient || player.kv3d) return { handled: false }
             if (player.isMusicClip) {
@@ -1453,7 +1487,7 @@ Item {
                 r.cover = player.tPoster.indexOf("http") === 0 ? player.tPoster : ""
                 return r
             }
-            var vgen = arguments.length >= 6 ? arguments[5] : 0
+            var vgen = Number(gen || 0)
             if (!AudioTools.available || player.opening || (player.videoUrl === "" && !player.streamInfo.audioUrl)) {
                 var why = !AudioTools.available ? "Распознавание треков работает через шлюз" : "Видео ещё загружается"
                 Qt.callLater(function () { if (vgen > 0) Haiku.songRecognizeResult(vgen, false, "", "", "", why) })
@@ -1534,8 +1568,9 @@ Item {
         introUndoMs=vlc.positionMs; introUndoTimer.restart()
         vlc.seek(Math.min(vlc.durationMs, vlc.positionMs + 85000))
     }
-    // Automatic skips (Settings.skipIntro), each once per episode and only when playback runs INTO the
-    // segment from before it — a viewer who seeks into the middle of the title is left alone.
+    // Automatic skips (per-series override if set, else global Settings.skipIntro), each once per episode
+    // and only when playback runs INTO the segment from before it — a viewer who seeks into the middle of the title is left alone.
+    readonly property bool autoSkipIntroEnabled: (Settings.showSkipIntroRev >= 0) && Settings.skipIntroFor(String(entry.id || ""))
     property bool leaderSkipped: false
     property bool introSkipped: false
     property string skipToast: ""
@@ -1549,7 +1584,7 @@ Item {
     Connections {
         target: vlc
         function onPositionMsChanged() {
-            if (!Settings.skipIntro || !player.ready || player.pip || !player.isSeries) return
+            if (!player.autoSkipIntroEnabled || !player.ready || player.pip || !player.isSeries) return
             var p = vlc.positionMs
             if (!player.leaderSkipped && player.leaderEndMs >= 3000 && p >= 0 && p < player.leaderEndMs - 500) {
                 player.leaderSkipped = true
@@ -1588,7 +1623,7 @@ Item {
         if (Qt.platform.os === "android" && Haiku.enabled) a.push(11)
         if (vlc.chapterCount > 0) a.push(3)
         a.push(4); a.push(5)
-        if (player.isSeries) a.push(12)
+        if (player.isSeries) { a.push(12); a.push(16) }
         a.push(13,14,15)
         if (player.inIntroWindow) a.push(6)
         return a
@@ -1615,6 +1650,7 @@ Item {
     }
     function extraLabel(i) {
         if (i === 6) return introButton
+        if (i === 16) return "Автопропуск заставок"
         return ["Скорость", "Размер субтитров", "Ровная громкость", "Главы", "Таймер сна", "A-B повтор", "Пропустить интро",
                 "Озвучка", "Субтитры", "Качество", "Сдвиг звука фильма", "Микрофон на время фильма", "До конца этой серии", "Оформление субтитров", "Отступ субтитров снизу", "Скрывать спойлеры"][i]
     }
@@ -1629,6 +1665,11 @@ Item {
         if (i === 7) return vlc.audioTracks.length > 1 ? player.dubLabel : "одна дорожка"
         if (i === 8) return player.subsLabel
         if (i === 12) return stopAfterEpisode ? "Остановиться в конце" : "Выкл"
+        if (i === 16) {
+            var sid = String(entry.id || "")
+            if (!player.autoSkipIntroEnabled) return Settings.hasShowSkipIntro(sid) ? "Выкл (сериал)" : "Выкл"
+            return Settings.hasShowSkipIntro(sid) ? "Вкл (сериал)" : "Вкл"
+        }
         if (i === 13) return Settings.subtitlePreset==="box" ? "На тёмной подложке" : "С контуром"
         if (i === 14) return Settings.subtitleBottom+"%"
         if (i === 15) return Settings.hideEpisodeSpoilers ? "Вкл" : "Выкл"
@@ -1639,6 +1680,15 @@ Item {
     }
     function extraAct(i, dir) {   // dir: -1/+1 for adjust, 0 for activate/toggle
         if (i === 12) { const enable=!stopAfterEpisode; sleepClock=Date.now(); Settings.setEpisodeSleep(enable); if (enable) sleepMin=0; return }
+        if (i === 16) {
+            var sid = String(entry.id || "")
+            if (sid !== "") {
+                var nextOn = !player.autoSkipIntroEnabled
+                Settings.setShowSkipIntro(sid, nextOn)
+                player.toast(nextOn ? "Автопропуск включён для этого сериала" : "Автопропуск выключен для этого сериала")
+            }
+            return
+        }
         if (i === 13 || i === 14) {
             if (i===13) Settings.subtitlePreset=Settings.subtitlePreset==="box" ? "outline" : "box"
             else Settings.subtitleBottom=Math.max(2,Math.min(22,Settings.subtitleBottom+(dir<0?-2:2)))
@@ -1721,6 +1771,7 @@ Item {
     property int recognizeIdx: 0             // 0 = Открыть в Музыке, 1 = В «Моё» (when ytMusicRef), last = Закрыть
     property bool recognizeSaved: false
     property int _recSeq: 0
+    property int _recVoiceGen: 0
     readonly property bool recognizePopShown: recognizeResult !== null && !player.pip && !player.ambient
     readonly property var recognizeActions: {
         if (!recognizeResult) return []
@@ -1748,6 +1799,13 @@ Item {
         }
         return 0
     }
+    function cancelRecognizeVoice(reason) {
+        if (player._recVoiceGen > 0) {
+            var g = player._recVoiceGen
+            player._recVoiceGen = 0
+            Haiku.songRecognizeResult(g, false, "", "", "", reason || "Видео сменилось")
+        }
+    }
     function recognizeCurrentSong(voiceGen) {
         if (!player.canRecognize) {
             if (voiceGen > 0) Haiku.songRecognizeResult(voiceGen, false, "", "", "", "Распознавание треков работает через шлюз")
@@ -1768,6 +1826,7 @@ Item {
         }
         player.dismissRecognize()
         player.recognizeBusy = true
+        player._recVoiceGen = voiceGen > 0 ? voiceGen : 0
         var seq = ++player._recSeq
         var reqEntryId = String(entry.id || "")
         var params = {
@@ -1783,8 +1842,15 @@ Item {
         }
         DebugRelay.mark("recognize start " + reqEntryId + " @" + params.posMs + "ms track=" + params.audioTrack)
         AudioTools.recognizeTrack(params, function (ok, data, error) {
-            if (seq !== player._recSeq || String(entry.id || "") !== reqEntryId) return
+            if (seq !== player._recSeq || String(entry.id || "") !== reqEntryId) {
+                if (voiceGen > 0 && player._recVoiceGen === voiceGen) {
+                    player._recVoiceGen = 0
+                    Haiku.songRecognizeResult(voiceGen, false, "", "", "", "Видео сменилось")
+                }
+                return
+            }
             player.recognizeBusy = false
+            if (voiceGen > 0 && player._recVoiceGen === voiceGen) player._recVoiceGen = 0
             if (!ok || !data) {
                 var errMsg = error || "Не удалось распознать трек"
                 DebugRelay.mark("recognize error: " + errMsg)
@@ -1833,7 +1899,7 @@ Item {
             player.openRecognizedSong(res)
         }
     }
-    onStreamIdChanged: { errIdx = 0; player.dismissRecognize(); player.recognizeBusy = false; ++player._recSeq }
+    onStreamIdChanged: { errIdx = 0; player.cancelRecognizeVoice("Видео сменилось"); player.dismissRecognize(); player.recognizeBusy = false; ++player._recSeq }
 
     // ---- D-pad grid ------------------------------------------------------------------------------
     // One grid line per VISUAL line: ←/→ walk the controls that sit next to each other on screen, ↑/↓
@@ -2139,10 +2205,10 @@ Item {
         else DebugRelay.mark("key? " + e.key)
     }
 
-    // Show the loading overlay only after 3s of no video; hide it as soon as playback advances.
+    // Show the loading overlay after 1.5s of no video (instead of 3s of silent black screen); hide as soon as playback advances.
     Timer {
         id: loadingTimer
-        interval: 3000
+        interval: 1500
         onTriggered: if (!player.ambient && (player.opening || player.gatewayRecovering || (player.awaitingOutput && vlc.status !== "error"))) player.loadingShown = true
     }
     // Every path that (re)starts a stream comes through here — drop any pending scrub with it, so a
@@ -2321,6 +2387,7 @@ Item {
         resumeDurMs = (entry.posMs === undefined && !player.isMusicClip && entry.fromStart !== true && p && p.durationMs > 0) ? p.durationMs : 0
         player.contentDelayMs = p && p.prefsVersion === 1 ? Number(p.contentDelayMs || 0) : 0
         vlc.audioDelayMs = Settings.syncMs + player.contentDelayMs
+        player._trailerFallbacks = (entry.trailerFallbacks || []).slice()
         if (player.kidsRowStart())
             player.openStream()   // plays when the answer is in (at once for a channel / UMP_PLAY_URL)
         ready = true
@@ -2328,7 +2395,7 @@ Item {
         player.focusOn("play")   // default focus = play/pause (not the audio line, empty until tracks load)
         player.wake()   // show chrome, then start the auto-hide countdown
     }
-    Component.onDestruction: { player.resetGatewayFailover(); dismissVerification(); DebugRelay.mark("player-closing"); saveProgress(true); WatchSessions.end(historySession); if (childSession) KidsMode.viewingEvent(childSession,"closed"); Haiku.filmMuted = false; if (!player.noSave || player.kv3d) RemoteRelay.pushState({}); vlc.stop(); vlc.setKeepScreenOn(false); DebugRelay.mark("player-closed") }   // #10: clear now-playing
+    Component.onDestruction: { player.cancelRecognizeVoice("Видео закрыто"); player.resetGatewayFailover(); dismissVerification(); DebugRelay.mark("player-closing"); saveProgress(true); WatchSessions.end(historySession); if (childSession) KidsMode.viewingEvent(childSession,"closed"); Haiku.filmMuted = false; if (!player.noSave || player.kv3d) RemoteRelay.pushState({}); vlc.stop(); vlc.setKeepScreenOn(false); DebugRelay.mark("player-closed") }   // #10: clear now-playing
 
     // Auto-next mutates `entry` in place (the Loader stays alive) — reload here.
     onEntryChanged: {
@@ -2368,6 +2435,7 @@ Item {
         player.playlistExhausted = false
         player.statsData = ({})
         player.streamId = ""   // new episode -> back to that episode's default quality
+        player._trailerFallbacks = (entry.trailerFallbacks || []).slice()
         var p = entry.fromStart === true ? null : player.savedProgress()
         resumeMs = (p && p.positionMs !== undefined) ? p.positionMs : 0
         resumeDurMs = (p && p.durationMs > 0) ? p.durationMs : 0
@@ -2450,6 +2518,8 @@ Item {
                 }
             }
             if (vlc.status === "error") {
+                if (player.isTrailer && vlc.positionMs < 5000 && player.tryNextTrailer("vlc-error"))
+                    return
                 if (player.canGatewayFallback) {
                     if (player.gwFailoverToken !== "") {
                         if (!player.gwFailoverUrgent) { player.gwFailoverUrgent = true; player.armLoading() }

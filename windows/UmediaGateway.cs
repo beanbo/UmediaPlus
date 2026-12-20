@@ -156,6 +156,10 @@ internal sealed class GatewayWindow : Form {
                 env["UMP_PREPARE_SCRIPT"]=Path.Combine(root,"tools","prepare_episode.py");
                 var rec=Path.Combine(root,"tools","recognize_song.py");
                 if(File.Exists(rec)) env["UMP_RECOGNIZE_SCRIPT"]=rec;
+                var intro=Path.Combine(root,"tools","detect_intro.py");
+                if(File.Exists(intro)) env["UMP_INTRO_SCRIPT"]=intro;
+                var cred=Path.Combine(root,"tools","detect_credits.py");
+                if(File.Exists(cred)) env["UMP_CREDITS_SCRIPT"]=cred;
             }
             child=Process.Start(info); state.Text="Запускается. Первый каталог может загружаться несколько минут."; stop.Enabled=true;
         } catch(Exception ex) { state.Text="Ошибка запуска: "+ex.Message; } finally { start.Enabled=true; }
